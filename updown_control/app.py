@@ -10,7 +10,7 @@ import time
 import threading
 from contextlib import contextmanager
 from functools import wraps
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -42,11 +42,35 @@ from rapidpy_common.ui import apply_card_shadow, apply_window_bounds_guard, load
 from rapidpy_common.resources import asset_directory  # noqa: E402
 from rapidpy_common.hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path
 from rapidpy_common.motor_diagnostic_safety import motor_diagnostic_operation, recover_motor_diagnostic
+from rapidpy_common.paths import station_data_directory
+from rapidpy_common.safety_ui import CloseoutGuard, LifecycleRunner, SafetyBanner
+from rapidpy_common.startup_closeout import (
+    CloseoutResult, SafeStateResult, SafetyLifecycle, describe_pending, owner_of,
+)
 from rapidpy_common.vacuum_diagnostic_safety import VacuumHoldSession, vacuum_binding, vacuum_serial_acknowledged
 
 
 APP_SETTINGS_PATH = Path.home() / ".rapidpy_updown_settings.json"
-DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parents[3] / "VB6" / "settings" / "Paleomag_v3.INI"
+APP_ID = "updown_control"
+DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parent.parent.parent.parent / "VB6" / "settings" / "Paleomag_v3.INI"
+
+
+def _default_settings_path() -> Path:
+    if getattr(sys, "_MEIPASS", None):
+        return station_data_directory(APP_ID) / "Paleomag_v3.INI"
+    return DEFAULT_SETTINGS_PATH
+
+
+def _is_bundle_settings_path(path: Path) -> bool:
+    bundle = getattr(sys, "_MEIPASS", None)
+    if not bundle:
+        return False
+    bundle_path = Path(bundle).resolve()
+    return any(candidate.is_relative_to(bundle_path) or any(
+        re.fullmatch(r"_MEI\d+", parent.name, re.IGNORECASE) for parent in candidate.parents
+    ) for candidate in (path.absolute(), path.resolve()))
+
+
 TOP_SWITCH_BIT = 4
 HIGH_SPEED_CONFIRM_CM_PER_SEC = 10.0
 DEFAULT_MANUAL_SPEED_CM_PER_SEC = 1.0
@@ -443,7 +467,7 @@ class UpDownSettings:
     squid_port: str = ""
     vacuum_port: str = ""
     squid_baud: int = 1200
-    settings_path: str = str(DEFAULT_SETTINGS_PATH)
+    settings_path: str = field(default_factory=lambda: str(_default_settings_path()))
     min_raw_count: int = 0
     max_raw_count: int = 40000
     pickup_raw: int = 425_000
@@ -654,6 +678,9 @@ def load_settings(path: Path = APP_SETTINGS_PATH) -> UpDownSettings:
     for key in merged:
         if key in payload:
             merged[key] = payload[key]
+    settings_path = merged["settings_path"]
+    if not isinstance(settings_path, str) or not settings_path.strip() or _is_bundle_settings_path(Path(settings_path)):
+        merged["settings_path"] = str(_default_settings_path())
     half_range = payload.get("scan_half_range_cm")
     if isinstance(half_range, (int, float)) and (math.isclose(float(half_range), 0.1) or math.isclose(float(half_range), 0.2)):
         merged["scan_half_range_cm"] = 2.0
@@ -667,6 +694,8 @@ def load_settings(path: Path = APP_SETTINGS_PATH) -> UpDownSettings:
 
 
 def save_settings(settings: UpDownSettings, path: Path = APP_SETTINGS_PATH) -> None:
+    if not settings.settings_path.strip() or _is_bundle_settings_path(Path(settings.settings_path)):
+        settings = replace(settings, settings_path=str(_default_settings_path()))
     try:
         path.write_text(json.dumps(asdict(settings), indent=2, sort_keys=True), encoding="utf-8")
     except OSError:
@@ -1810,6 +1839,23 @@ def _guarded_lift_motion(method):
     return wrapped
 
 
+class _RecoveryStore:
+    """Run the binding check and attach inside the family wrapper's operation lock."""
+
+    def __init__(self, store, attach):
+        self._store = store
+        self._attach = attach
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+    @contextmanager
+    def operation_lease(self):
+        with self._store.operation_lease():
+            self._attach()
+            yield
+
+
 class UpDownController:
     def __init__(self, profile: SettingsProfile, *, safety_store=None) -> None:
         self.profile = profile
@@ -1820,6 +1866,7 @@ class UpDownController:
         self._observations = None
         self._abort_allowed = False
         self._port = ''
+        self._recovery_only = False
         self.held_station = None
 
     @property
@@ -1829,7 +1876,7 @@ class UpDownController:
     def safety_profile(self, port=None):
         profile = asdict(self.profile)
         profile.pop('path')  # The physical configuration, not its file location.
-        return {'helper': 'updown_control', 'motor_port': (self._port if port is None else port).upper(), 'configuration': profile}
+        return {'helper': APP_ID, 'motor_port': (self._port if port is None else port).upper(), 'configuration': profile}
 
     @contextmanager
     def motion_operation(self, operation):
@@ -1842,12 +1889,15 @@ class UpDownController:
             else:
                 if not self.is_connected:
                     raise HardwareSafetyError('Connect the original lift controller before motion.')
+                if self._recovery_only:
+                    raise HardwareSafetyError('Select Connect for the lift before moving it.')
                 self._operation_owner = owner
                 nested = False
         if nested:
             yield self._observations
             return
         try:
+            operation = {**operation, 'owner_app': APP_ID}
             operation_scope = (self.held_station.motion_operation(self, operation)
                                if self.held_station is not None and self.held_station.active
                                else motor_diagnostic_operation(self.motor, self.profile.updown_axis, operation, self.safety_profile(), store=self._safety_store))
@@ -1864,16 +1914,60 @@ class UpDownController:
                 self._observations = None
                 self._operation_owner = None
 
-    def recover_stopped_in_place(self):
+    def _open_lift_for_stop(self, binding):
+        port = binding.get('motor_port')
+        if not isinstance(port, str) or not port:
+            raise HardwareSafetyError('The original lift port is missing from the saved operation.')
+        if self.safety_profile(port) != binding:
+            raise HardwareSafetyError(f'Restore the original lift settings for {port}, then select Recover now.')
+        if not self.is_connected or self._port.upper() != port or self._recovery_only:
+            try:
+                self.motor.open_for_stop(port, baudrate=57600)
+            except Exception as exc:
+                raise HardwareSafetyError(f'Connect the original lift controller on {port}, then select Recover now.') from exc
+            self._port = port
+            self._recovery_only = True
+
+    def recover_stopped_in_place(self, *, expected=None):
         with self._binding_lock:
             if self.operation_active:
                 raise HardwareSafetyError('Wait for the active scan to settle before recovery.')
-            if not self.is_connected:
-                raise HardwareSafetyError('Connect the original lift controller before recovery.')
             if self.held_station is not None and self.held_station.active:
+                if expected is not None:
+                    raise HardwareSafetyError('Finish the held vacuum recovery before checking the lift separately.')
+                status = describe_pending(APP_ID, self._safety_store)
+                if status.kind != 'own' or status.state['token'] != self.held_station.token:
+                    raise HardwareSafetyError(status.message)
                 self.held_station.verify_lift()
                 return self.held_station._publish()
-            return recover_motor_diagnostic(self.motor, self.profile.updown_axis, self.safety_profile(), store=self._safety_store)
+
+            status = describe_pending(APP_ID, self._safety_store)
+            if expected is None:
+                if status.kind == 'own' and status.state['family'] == 'motion_diagnostic':
+                    expected = status.state
+                    if not self.is_connected or self.safety_profile() != expected['profile']:
+                        raise HardwareSafetyError('Use Recover now to connect the original lift before recovery.')
+                elif status.kind != 'none':
+                    raise HardwareSafetyError(status.message)
+                elif not self.is_connected:
+                    raise HardwareSafetyError('Connect the original lift controller before recovery.')
+            profile = expected['profile'] if expected is not None else self.safety_profile()
+
+            def attach():
+                if self._safety_store.pending() != expected:
+                    raise HardwareSafetyError('The unfinished operation changed. Select Recover now to check it again.')
+                if expected is not None:
+                    if (expected['family'] != 'motion_diagnostic' or owner_of(expected).app_id != APP_ID
+                            or profile.get('helper') != APP_ID or expected['plan'].get('helper', APP_ID) != APP_ID):
+                        raise HardwareSafetyError('The saved operation does not match this lift.')
+                    self._open_lift_for_stop(profile)
+                else:
+                    self._safety_store.begin('motion_diagnostic', {
+                        'action': 'verify_stopped_in_place', 'owner_app': APP_ID,
+                    }, profile)
+
+            store = _RecoveryStore(self._safety_store, attach)
+            return recover_motor_diagnostic(self.motor, self.profile.updown_axis, profile, store=store)
 
     def apply_settings_profile(self, profile: SettingsProfile) -> None:
         with self._binding_lock:
@@ -1891,22 +1985,21 @@ class UpDownController:
             if self.operation_active:
                 raise HardwareSafetyError('Wait for the active lift diagnostic before changing connections.')
             if self.held_station is not None and self.held_station.active:
+                status = describe_pending(APP_ID, self._safety_store)
+                if status.kind != 'own' or status.state['token'] != self.held_station.token:
+                    raise HardwareSafetyError(status.message)
                 self.held_station.bind_lift(self, port)
                 self.motor.connect(port, baudrate=57600)
                 self._port = port
+                self._recovery_only = False
                 return
             with self._safety_store.operation_lease():
-                pending = self._safety_store.pending()
-                if pending:
-                    if pending['family'] == 'station_diagnostic':
-                        if pending['profile'].get('resources', {}).get('lift') != self.safety_profile(port):
-                            raise HardwareSafetyError('Restore the original participating lift before vacuum recovery.')
-                    elif pending['family'] != 'motion_diagnostic':
-                        raise HardwareSafetyError('Recover the unfinished operation in its original app before connecting the lift helper.')
-                    else:
-                        self._safety_store.pending(self.safety_profile(port))
+                status = describe_pending(APP_ID, self._safety_store)
+                if status.kind != 'none':
+                    raise HardwareSafetyError(status.message)
                 self.motor.connect(port, baudrate=57600)
                 self._port = port
+                self._recovery_only = False
 
     def disconnect(self) -> None:
         with self._binding_lock:
@@ -2136,6 +2229,184 @@ class ScanWorker(QtCore.QThread):
             self.scan_failed.emit(str(exc))
 
 
+class _UpDownVacuumSession(VacuumHoldSession):
+    lift_verified = False
+
+    def verify_lift(self):
+        samples = super().verify_lift()
+        self.lift_verified = bool(samples)
+        return samples
+
+
+class UpDownSafety(SafetyLifecycle):
+    def __init__(self, controller, vacuum, squid, *, stop_workers):
+        self.controller = controller
+        self.vacuum = vacuum
+        self.squid = squid
+        self.store = controller._safety_store
+        self.session = _UpDownVacuumSession(vacuum, store=self.store, helper=APP_ID)
+        controller.held_station = self.session
+        self._verification_message = ''
+        self.vacuum_off_verified = False
+        super().__init__(APP_ID, store=self.store, recover_own=self._recover_own,
+                         release_held=self._release_held, is_holding=lambda: self.session.active,
+                         stop_workers=stop_workers)
+
+    def check(self, method):
+        self._verification_message = ''
+        result = method()
+        if result.ok and self._verification_message:
+            return replace(result, message=self._verification_message)
+        return result
+
+    def prepare_lift_output(self):
+        if not self.session.active:
+            return self.prepare_output()
+        # A vacuum hold initiated here deliberately shares its journal with lift
+        # motion. Preserve the specimen grip throughout that work.
+        status = describe_pending(APP_ID, self.store)
+        if status.kind == 'none':
+            return SafeStateResult(False, 'held', 'The saved vacuum hold could not be found. Keep the vacuum on.', True)
+        if status.kind != 'own':
+            return SafeStateResult(False, status.kind, status.message)
+        if status.state['token'] != self.session.token or status.state['profile'] != self.session.profile:
+            return SafeStateResult(False, 'held', 'The lift or vacuum settings changed. Use Recover now before moving the lift.', True)
+        if self.session.faulted:
+            return SafeStateResult(False, 'held', 'Vacuum recovery is pending. Use Recover now before moving the lift.', True)
+        return SafeStateResult(True, 'joint', 'Vacuum grip stays on during lift motion.')
+
+    def command_vacuum(self, enabled):
+        self.vacuum_off_verified = False
+        self.session.operation = {'action': 'updown_vacuum_hold', 'owner_app': APP_ID}
+        try:
+            self.session.start(self.controller, enabled=enabled)
+        except Exception:
+            if not self.session.active:
+                self.session._release()
+            raise
+        self.vacuum_off_verified = not enabled
+
+    def verify_lift(self):
+        status = describe_pending(APP_ID, self.store)
+        if status.kind != 'none' and not self.session.active:
+            return self.recover_now()
+        try:
+            self.controller.recover_stopped_in_place()
+        except Exception as exc:
+            return SafeStateResult(False, 'own', f'Lift stop unverified. Vacuum was left as it was. {exc}', True)
+        return SafeStateResult(True, 'none', 'Lift stop verified. Vacuum was left as it was.')
+
+    def _recover_own(self, expected):
+        if expected['family'] == 'motion_diagnostic':
+            try:
+                self.controller.recover_stopped_in_place(expected=expected)
+            except Exception as exc:
+                if isinstance(exc, HardwareSafetyError) and str(exc).startswith('Another process is updating'):
+                    raise
+                port = expected['profile'].get('motor_port', 'the original port')
+                raise HardwareSafetyError(f'Lift stop unverified on {port}. Vacuum was left as it was. {exc}') from exc
+            self._verification_message = 'Lift stop verified. Vacuum was left as it was.'
+        elif expected['family'] == 'station_diagnostic':
+            self._recover_vacuum(expected)
+        else:
+            raise HardwareSafetyError('Use the original instrument panel to recover this operation.')
+
+    def _release_held(self):
+        self._recover_vacuum(self.store.pending())
+
+    def _recover_vacuum(self, expected):
+        session = self.session
+        self.vacuum_off_verified = session.lift_verified = False
+        binding = (expected or {}).get('profile', {}).get('resources', {})
+        if not isinstance(binding, dict) or not isinstance(binding.get('vacuum'), dict):
+            raise HardwareSafetyError('The saved lift and vacuum settings could not be confirmed.')
+        lift_binding = binding.get('lift')
+        vacuum = binding['vacuum']
+        port = vacuum.get('port')
+
+        def attach():
+            current = self.store.pending()
+            if (current is None or current != expected or current['family'] != 'station_diagnostic'
+                    or owner_of(current).app_id != APP_ID or current['profile'].get('helper') != APP_ID
+                    or current['plan'].get('helper', APP_ID) != APP_ID
+                    or (session.active and (session.token != current['token'] or session.profile != current['profile']))):
+                raise HardwareSafetyError('The saved vacuum operation changed. Check the banner and select Recover now.')
+            baud = vacuum.get('baud')
+            if (not isinstance(port, str) or not port or type(baud) is not int or baud <= 0
+                    or vacuum_binding(self.vacuum, port, baud) != vacuum):
+                raise HardwareSafetyError('Restore the original vacuum controller settings.')
+            if 'lift' in binding:
+                if not isinstance(lift_binding, dict):
+                    raise HardwareSafetyError('Restore the original participating lift settings.')
+                if session.active and session._lift is not self.controller:
+                    raise HardwareSafetyError('The participating lift could not be confirmed. Keep the vacuum on.')
+                self.controller._open_lift_for_stop(lift_binding)
+            if not self.vacuum.is_connected or vacuum_binding(self.vacuum) != vacuum:
+                try:
+                    self.vacuum.connect(port, baudrate=baud)
+                except Exception as exc:
+                    raise HardwareSafetyError(f'Connect the original vacuum controller on {port}, then select Recover now.') from exc
+
+        with self.controller._binding_lock:
+            if self.controller.operation_active:
+                raise HardwareSafetyError('Wait for the scan to stop before checking the lift and vacuum.')
+            try:
+                if session.active:
+                    attach()  # The held session still has the operation lock.
+                else:
+                    session.store = _RecoveryStore(self.store, attach)
+                session.recover(self.controller if 'lift' in binding else None)
+            except Exception as exc:
+                if isinstance(exc, HardwareSafetyError) and str(exc).startswith('Another process is updating'):
+                    raise
+                vacuum_label = f'Vacuum off unverified on {port}.' if port else 'Vacuum off unverified.'
+                raise HardwareSafetyError(f'{self._lift_summary(binding)} {vacuum_label} {exc}') from exc
+            finally:
+                session.store = self.store
+        self.vacuum_off_verified = True
+        self._verification_message = f'{self._lift_summary(binding)} Vacuum off acknowledged.'
+
+    def _lift_summary(self, binding):
+        if 'lift' not in binding:
+            return 'No lift participated in the vacuum hold.'
+        return 'Lift stop verified.' if self.session.lift_verified else 'Lift stop unverified.'
+
+    def closeout(self, *, workers_stopped=False):
+        self._verification_message = ''
+        result = super().closeout(workers_stopped=workers_stopped)
+        if not result.can_close:
+            return result
+        if self._verification_message and result.message == 'Outputs verified off.':
+            result = replace(result, message=self._verification_message)
+        errors = []
+        for name, device in (('Lift', self.controller), ('Vacuum', self.vacuum), ('SQUID', self.squid)):
+            try:
+                device.disconnect()
+            except Exception as exc:
+                errors.append(f'{name} disconnect failed. {exc}')
+        if errors:
+            return CloseoutResult(False, False, ' '.join([result.message, *errors]))
+        return result
+
+
+class _UpDownCloseoutGuard(CloseoutGuard):
+    @QtCore.Slot(object)
+    def _closeout_finished(self, result):
+        super()._closeout_finished(result)
+        if not self._closing:
+            self._window._resume_after_close_cancel(result)
+
+
+def _prepare_lift_output(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if self._scan_worker is not None:
+            self._append('Wait for the scan to stop before moving the lift again.')
+            return
+        self._run_safety(self._safety.prepare_lift_output, lambda: method(self, *args, **kwargs))
+    return guarded
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -2146,12 +2417,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.controller = UpDownController(self.settings_profile)
         self.squid = SquidMomentReader()
         self.vacuum = VacuumController()
-        self._vacuum_session = None
+        self._safety = UpDownSafety(self.controller, self.vacuum, self.squid, stop_workers=self._stop_workers)
+        self._vacuum_session = self._safety.session
         self._vacuum_command_known = False
         self._calibration = read_calibration_from_settings(self.settings_profile.path)
         self._baseline_raw: tuple[float, float, float] | None = None
         self._scan_worker: ScanWorker | None = None
         self._close_after_cleanup = False
+        self._startup_pending = True
+        self._startup_scheduled = False
+        self._safety_busy = False
+        self._after_safety = None
         self._scan_points: list[ScanPoint] = []
         self._plot_suggested_z_cm: float | None = None
         self._plot_suggested_target_raw: int | None = None
@@ -2164,6 +2440,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pending_meas_pos_suggestion: int | None = None
         self._motion_fault_message = ""
         self._build_ui()
+        self._safety_runner = LifecycleRunner(self)
+        self._safety_runner.finished.connect(self._safety_finished)
+        self._close_guard = _UpDownCloseoutGuard(self, self._safety, banner=self._safety_banner, log=self._append)
         self._apply_local_style()
         self._configure_accessibility()
         self.setMinimumSize(1160, 740)
@@ -2173,14 +2452,88 @@ class MainWindow(QtWidgets.QMainWindow):
         self._populate_squid_ports()
         self._load_settings_into_widgets()
         self._apply_profile_to_ui(reset_motion=True)
-        QtCore.QTimer.singleShot(350, self._autodetect_squid_port)
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        if not self._startup_scheduled:
+            self._startup_scheduled = True
+            QtCore.QTimer.singleShot(0, self, self._start_safety_check)
+
+    def _start_safety_check(self):
+        if self._startup_pending and not self._close_after_cleanup:
+            self._run_safety(self._safety.startup, startup=True)
+
+    def _safety_available(self):
+        if self._startup_pending or self._safety_busy or self._close_after_cleanup:
+            self._append('Wait for the lift and vacuum safety check to finish.')
+            return False
+        return True
+
+    def _run_safety(self, method, after=None, *, startup=False):
+        if not startup and not self._safety_available():
+            return False
+        self._safety_busy = True
+        self._after_safety = after
+        self._poll_timer.stop()
+        self._safety_banner.recover_button.setEnabled(False)
+        self._safety_line.setText('Checking lift and vacuum safety…')
+        self._safety_runner.start(lambda: self._safety.check(method))
+        return True
+
+    @QtCore.Slot(object)
+    def _safety_finished(self, result):
+        startup = self._startup_pending
+        self._startup_pending = self._safety_busy = False
+        after, self._after_safety = self._after_safety, None
+        if self._close_after_cleanup:
+            return
+        if isinstance(result, Exception):
+            result = SafeStateResult(False, 'error', f'Outputs NOT verified off. {result}')
+        self._safety_banner.recover_button.setEnabled(True)
+        self._safety_banner.show_status(result)
+        self._safety_line.setText(result.message)
+        self._append(result.message)
+        if self._safety.vacuum_off_verified:
+            self._update_vacuum_visual(False, known=True)
+        elif self._station_outputs_held() and self._vacuum_session.faulted:
+            self._update_vacuum_visual(True, known=False)
+        self._update_connections_status()
+        if after is not None and result.ok:
+            after()
         self._poll_timer.start()
+        if startup and result.ok and not self._safety._verification_message:
+            QtCore.QTimer.singleShot(350, self, self._autodetect_squid_port)
+
+    def _recover_now(self):
+        if self._scan_worker is not None:
+            self._append('Stop the scan and wait for it to finish before recovery.')
+            return
+        self._run_safety(self._safety.recover_now)
+
+    def _stop_workers(self):
+        self._poll_timer.stop()
+        if self._scan_worker is not None:
+            if self._scan_worker.isRunning():
+                self._scan_worker.request_stop()
+            return False
+        return not self._safety_busy and not self.controller.operation_active
+
+    def _resume_after_close_cancel(self, result):
+        self._close_after_cleanup = False
+        self._startup_pending = False
+        self._safety_banner.recover_button.setEnabled(True)
+        self._safety_line.setText(str(result) if isinstance(result, Exception) else result.message)
+        if self._safety.vacuum_off_verified:
+            self._update_vacuum_visual(False, known=True)
+        self._poll_timer.start()
+        self._poll_live_state()
 
     def _load_profile(self, path: Path) -> SettingsProfile:
         try:
             return _load_settings_profile(path)
         except Exception:
-            fallback = DEFAULT_SETTINGS_PATH if DEFAULT_SETTINGS_PATH.exists() else path
+            default = _default_settings_path()
+            fallback = default if default.exists() else path
             if fallback.exists():
                 return _load_settings_profile(fallback)
             return SettingsProfile(
@@ -2252,6 +2605,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._shell_host.show()
 
     def _build_ui(self) -> None:
+        exit_action = self.menuBar().addMenu('File').addAction('Exit')
+        exit_action.setShortcut(QtGui.QKeySequence.StandardKey.Quit)
+        exit_action.triggered.connect(self.close)
         root = QtWidgets.QWidget(self)
         self._glass_header = install_glass_shell(
             self,
@@ -2284,6 +2640,14 @@ class MainWindow(QtWidgets.QMainWindow):
         outer = QtWidgets.QVBoxLayout(root)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(8)
+        self._safety_banner = SafetyBanner(self)
+        self._safety_banner.label.setWordWrap(True)
+        self._safety_banner.recover_requested.connect(self._recover_now)
+        outer.addWidget(self._safety_banner)
+        self._safety_line = QtWidgets.QLabel('Checking for unfinished operations…')
+        self._safety_line.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self._safety_line.setWordWrap(True)
+        outer.addWidget(self._safety_line)
 
         header = QtWidgets.QFrame()
         header.setObjectName("card")
@@ -3113,7 +3477,7 @@ class MainWindow(QtWidgets.QMainWindow):
         scan_running = getattr(self, "_scan_worker", None) is not None
         held = self._station_outputs_held()
         vac_faulted = held and getattr(self._vacuum_session, "faulted", False)
-        motor_ok = self.controller.is_connected
+        motor_ok = self.controller.is_connected and not self.controller._recovery_only
         squid_ok = self.squid.is_connected
         vac_ok = self.vacuum.is_connected
 
@@ -3184,7 +3548,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._populate_port_combo(self.squid_port_combo, self._available_ports(), self._settings.squid_port)
 
     def _autodetect_squid_port(self) -> None:
-        if not hasattr(self, "squid_port_combo"):
+        if self._startup_pending or self._safety_busy or self._close_after_cleanup or self._scan_worker is not None:
             return
         ports = self._available_ports()
         existing = self.squid_port_combo.currentText().strip() or self._settings.squid_port.strip()
@@ -3192,7 +3556,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self._populate_port_combo(self.squid_port_combo, ports, existing)
             return
 
-        detected = next((port for port in ports if _probe_squid_port(port)), "")
+        try:
+            with self._safety.store.operation_lease():
+                if describe_pending(APP_ID, self._safety.store).kind != 'none':
+                    return
+                detected = next((port for port in ports if _probe_squid_port(port)), "")
+        except HardwareSafetyError:
+            return
         self._populate_port_combo(self.squid_port_combo, ports, detected)
         if detected:
             self._settings.squid_port = detected
@@ -3213,47 +3583,33 @@ class MainWindow(QtWidgets.QMainWindow):
         session = getattr(self, '_vacuum_session', None)
         return session is not None and session.active
 
-    def _release_vacuum_station(self):
-        if self._station_outputs_held():
-            return self._vacuum_session.close()
-        self._vacuum_session = VacuumHoldSession(self.vacuum, store=self.controller._safety_store)
-        self.controller.held_station = self._vacuum_session
-        pending = self.controller._safety_store.pending()
-        if pending is not None and pending['family'] == 'station_diagnostic':
-            return self._vacuum_session.recover(self.controller)
-        return self._vacuum_session.start(self.controller, enabled=False)
-
     def _recover_vacuum_station(self):
-        self._toggle_vacuum(False)
+        self._recover_now()
 
     def _connect_vacuum(self) -> None:
         if self._scan_worker is not None:
             self._append('Release held outputs and wait for scan cleanup before changing vacuum connections.')
+            return
+        if not self._safety_available():
             return
         port = self.vacuum_port_combo.currentText().strip()
         if not port:
             self._append('Select the original vacuum COM port first.')
             return
         try:
-            store = self.controller._safety_store
             if self._station_outputs_held():
-                if self._vacuum_session.profile['resources']['vacuum'] != vacuum_binding(self.vacuum, port, 9600):
-                    raise HardwareSafetyError('Reconnect only the original held vacuum port.')
-                self._vacuum_session.verify_lift()
+                raise HardwareSafetyError('Use Recover now to reconnect and release the held vacuum.')
+            with self._safety.store.operation_lease():
+                status = describe_pending(APP_ID, self._safety.store)
+                if status.kind != 'none':
+                    self._safety_banner.show_status(status)
+                    raise HardwareSafetyError(status.message)
                 self.vacuum.connect(port)
-                self._vacuum_session.vacuum_unverified = True
-                self._vacuum_session.faulted = True
-            else:
-                with store.operation_lease():
-                    pending = store.pending()
-                    if pending and (pending['family'] != 'station_diagnostic' or
-                            pending['profile'].get('resources', {}).get('vacuum') != vacuum_binding(self.vacuum, port, 9600)):
-                        raise HardwareSafetyError('Recover the original unfinished operation before connecting this vacuum controller.')
-                    self.vacuum.connect(port)
         except Exception as exc:
             self._append('Vacuum connection failed: ' + str(exc))
             return
         self._settings.vacuum_port = port
+        self._safety.vacuum_off_verified = False
         self._vacuum_command_known = False
         self._append(f'Vacuum connected on {port}; no reset or output command was issued. Pressure telemetry is unavailable.')
         self._update_vacuum_status()
@@ -3262,52 +3618,43 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._scan_worker is not None:
             self._append('Wait for scan cleanup before releasing vacuum and disconnecting.')
             return
-        try:
-            if self.vacuum.is_connected:
-                self._release_vacuum_station()
-            self.vacuum.disconnect()
-        except Exception as exc:
-            self._append('Vacuum disconnect withheld; recovery remains pending: ' + str(exc))
-            return
-        self._settings.vacuum_enabled = False
-        self._vacuum_command_known = True
-        with QtCore.QSignalBlocker(self.vacuum_toggle_btn):
-            self.vacuum_toggle_btn.setChecked(False)
-        self._set_vacuum_toggle_visual(False)
-        self._append('Vacuum outputs acknowledged off; disconnected.')
-        self._update_vacuum_status()
+        self._run_safety(self._safety.prepare_output, lambda: self._apply_vacuum_command(False, disconnect=True))
 
     def _toggle_vacuum(self, enabled: bool) -> None:
+        self._update_vacuum_visual(self._station_outputs_held(), known=self._vacuum_command_known)
         if self._scan_worker is not None:
-            with QtCore.QSignalBlocker(self.vacuum_toggle_btn):
-                self.vacuum_toggle_btn.setChecked(self._station_outputs_held())
             self._append('Stop the scan and wait for cleanup before changing held vacuum outputs.')
             return
+        self._run_safety(self._safety.prepare_output, lambda: self._apply_vacuum_command(enabled))
+
+    def _apply_vacuum_command(self, enabled, *, disconnect=False):
         try:
-            if enabled:
-                if self._station_outputs_held():
-                    raise HardwareSafetyError('Vacuum is already held; recover or release the original station.')
-                self._vacuum_session = VacuumHoldSession(self.vacuum, store=self.controller._safety_store)
-                self.controller.held_station = self._vacuum_session
-                self._vacuum_session.start(self.controller)
-            else:
-                self._release_vacuum_station()
+            if enabled or (self.vacuum.is_connected and not self._safety.vacuum_off_verified):
+                self._safety.command_vacuum(enabled)
+            if disconnect:
+                self.vacuum.disconnect()
         except Exception as exc:
-            held = self._station_outputs_held()
-            self._vacuum_command_known = False
-            with QtCore.QSignalBlocker(self.vacuum_toggle_btn):
-                self.vacuum_toggle_btn.setChecked(held)
-            self._set_vacuum_toggle_visual(held)
-            if held:
-                self.vacuum_toggle_btn.setText('Vacuum recovery pending')
-            self._append('Vacuum state requires review: ' + str(exc))
+            self._update_vacuum_visual(self._station_outputs_held(), known=self._safety.vacuum_off_verified)
+            self._safety_banner.show_status(describe_pending(APP_ID, self._safety.store))
+            self._append('Vacuum command failed. ' + str(exc))
             return
+        known = enabled or self._safety.vacuum_off_verified
+        self._update_vacuum_visual(enabled, known=known)
+        if enabled:
+            self._append('Vacuum hold acknowledged.')
+        elif known:
+            self._append('Vacuum off acknowledged.' + (' Controller disconnected.' if disconnect else ''))
+        else:
+            self._append('Vacuum controller is disconnected. Its outputs are unverified.')
+
+    def _update_vacuum_visual(self, enabled, *, known):
         self._settings.vacuum_enabled = enabled
-        self._vacuum_command_known = True
+        self._vacuum_command_known = known
         with QtCore.QSignalBlocker(self.vacuum_toggle_btn):
             self.vacuum_toggle_btn.setChecked(enabled)
         self._set_vacuum_toggle_visual(enabled)
-        self._append('Vacuum hold acknowledged; station ownership retained.' if enabled else 'Vacuum release acknowledged; station ownership released.')
+        if enabled and self._vacuum_session.faulted:
+            self.vacuum_toggle_btn.setText('Vacuum recovery pending')
         self._update_vacuum_status()
 
     def _load_settings_into_widgets(self) -> None:
@@ -3459,7 +3806,7 @@ class MainWindow(QtWidgets.QMainWindow):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self,
             "Select Settings File",
-            self.settings_path_edit.text().strip() or str(DEFAULT_SETTINGS_PATH),
+            self.settings_path_edit.text().strip() or str(_default_settings_path()),
             "Settings Files (*.ini *.json);;INI Files (*.ini);;JSON Files (*.json);;All Files (*)",
         )
         if path:
@@ -3476,10 +3823,15 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._scan_worker is not None or self.controller.operation_active:
             self._append('Wait for scan cleanup before reloading motor settings.')
             return
+        if not self._safety_available():
+            return
         if self._station_outputs_held():
             self._append('Release the held vacuum station before changing motor settings.')
             return
-        path = Path(self.settings_path_edit.text().strip())
+        path = Path(self.settings_path_edit.text().strip() or _default_settings_path())
+        if _is_bundle_settings_path(path):
+            self._append('Select station settings from a permanent folder.')
+            return
         if not path.exists():
             QtWidgets.QMessageBox.warning(self, "Missing Settings", f"Could not find settings file:\n{path}")
             return
@@ -3498,10 +3850,15 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._scan_worker is not None or self.controller.operation_active:
             self._append('Wait for scan cleanup before saving motor settings.')
             return
+        if not self._safety_available():
+            return
         if self._station_outputs_held():
             self._append('Release the held vacuum station before saving motor settings.')
             return
-        path = Path(self.settings_path_edit.text().strip())
+        path = Path(self.settings_path_edit.text().strip() or _default_settings_path())
+        if _is_bundle_settings_path(path):
+            self._append('Save the station settings in a permanent folder.')
+            return
         if not path.suffix:
             path = path.with_suffix(".ini")
             self.settings_path_edit.setText(str(path))
@@ -3533,6 +3890,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._scan_worker is not None:
             self._append('Wait for scan cleanup before changing the motor connection.')
             return
+        if not self._safety_available():
+            return
         port = self.motor_port_combo.currentText().strip()
         if not port:
             QtWidgets.QMessageBox.warning(self, "Missing Port", "Select the motor COM port first.")
@@ -3551,10 +3910,16 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._scan_worker is not None or self.controller.operation_active:
             self._append('Stop the scan and wait for verified cleanup before disconnecting the motor.')
             return
+        if not self._safety_available():
+            return
         if self._station_outputs_held():
             self._append('Release the held vacuum station before disconnecting its lift.')
             return
-        self.controller.disconnect()
+        try:
+            self.controller.disconnect()
+        except Exception as exc:
+            self._append(f'Lift disconnect failed. {exc}')
+            return
         self._append("Disconnected motor")
         self._update_connections_status()
         self._poll_live_state()
@@ -3562,6 +3927,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _connect_squid(self) -> None:
         if self._scan_worker is not None:
             self._append('Wait for scan cleanup before changing the SQUID connection.')
+            return
+        if not self._safety_available():
             return
         port = self.squid_port_combo.currentText().strip()
         if not port:
@@ -3580,7 +3947,13 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._scan_worker is not None:
             self._append('Wait for scan cleanup before disconnecting the SQUID.')
             return
-        self.squid.disconnect()
+        if not self._safety_available():
+            return
+        try:
+            self.squid.disconnect()
+        except Exception as exc:
+            self._append(f'SQUID disconnect failed. {exc}')
+            return
         self._append("Disconnected SQUID")
         self._update_connections_status()
 
@@ -3697,7 +4070,10 @@ class MainWindow(QtWidgets.QMainWindow):
         return False
 
     def _update_connections_status(self) -> None:
-        motor_status = "connected" if self.controller.is_connected else "disconnected"
+        if self.controller.is_connected:
+            motor_status = 'connected for recovery only' if self.controller._recovery_only else 'connected'
+        else:
+            motor_status = 'disconnected'
         squid_status = "connected" if self.squid.is_connected else "disconnected"
         vacuum_status = "connected" if self.vacuum.is_connected else "disconnected"
         vacuum_state = ('commanded ON' if self.vacuum.is_enabled else 'commanded OFF') if self._vacuum_command_known else 'unverified'
@@ -3931,8 +4307,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.safety_label.setText(message)
 
     def _poll_live_state(self) -> None:
-        if not self.controller.is_connected:
-            self.current_position_pill.setText("Z disconnected")
+        if self._startup_pending or self._safety_busy or self._close_after_cleanup or self._scan_worker is not None:
+            return
+        if not self.controller.is_connected or self.controller._recovery_only:
+            self.current_position_pill.setText('Z recovery only' if self.controller.is_connected else 'Z disconnected')
             if self.current_position_pill.property("status") != "neutral":
                 self.current_position_pill.setProperty("status", "neutral")
                 _repolish(self.current_position_pill)
@@ -3987,10 +4365,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._append('Wait for the active scan to settle before starting another lift operation.')
             return False
         if self.controller.is_connected:
+            if self.controller._recovery_only:
+                self._append('Select Connect for the lift before moving it.')
+                return False
             return True
         QtWidgets.QMessageBox.warning(self, "Motor Not Connected", "Connect the up/down motor first.")
         return False
 
+    @_prepare_lift_output
     def _move_checked(self, target: int, action: str, *, allow_outside_safe_bounds: bool = False) -> MoveResult | None:
         if not self._require_motor():
             return None
@@ -4034,6 +4416,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self._move_checked(target, "Move To Assumed Meas Z")
 
+    @_prepare_lift_output
     def _home_to_top(self) -> None:
         if not self._require_motor():
             return
@@ -4046,6 +4429,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._append(f"Home To Top: final={result.final_position:,}, success={result.success}")
         self._poll_live_state()
 
+    @_prepare_lift_output
     def _move_to_preset(self, name: str, target: int, use_pickup: bool = False, use_dropoff: bool = False) -> None:
         if not self._require_motor():
             return
@@ -4065,6 +4449,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._append(f"{name.title()}: target={target:,}, final={result.final_position:,}, success={result.success}")
         self._poll_live_state()
 
+    @_prepare_lift_output
     def _jog_relative(self, upward: bool) -> None:
         if not self._require_motor():
             return
@@ -4100,6 +4485,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _take_squid_baseline(self) -> None:
         if self._scan_worker is not None:
             self._append('Wait for scan cleanup before replacing the SQUID baseline.')
+            return
+        if not self._safety_available():
             return
         if not self.squid.is_connected:
             QtWidgets.QMessageBox.warning(self, "SQUID Not Connected", "Connect the SQUID port first.")
@@ -4151,6 +4538,7 @@ class MainWindow(QtWidgets.QMainWindow):
             values.append(upper)
         return values, low, high
 
+    @_prepare_lift_output
     def _start_scan(self) -> None:
         if self._scan_worker is not None:
             return
@@ -4250,6 +4638,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self._close_after_cleanup:
             QtWidgets.QMessageBox.warning(self, "Scan Failed", message)
 
+    @QtCore.Slot()
     def _scan_thread_finished(self) -> None:
         self.scan_start_btn.setEnabled(True)
         self.scan_stop_btn.setEnabled(False)
@@ -4263,14 +4652,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._scan_worker is not None:
             self._append('Stop the scan and wait for cleanup before explicit lift recovery.')
             return
-        try:
-            record = self.controller.recover_stopped_in_place()
-            self._set_motion_fault(None)
-            self._append('Lift stop verified in place; recovery evidence saved as ' + record.treatment_id)
-            self._poll_live_state()
-        except Exception as exc:
-            self._set_motion_fault(str(exc))
-            self._append('Lift recovery remains pending: ' + str(exc))
+        self._run_safety(self._safety.verify_lift, lambda: self._set_motion_fault(None))
 
     def _refresh_plot(self, suggested_z_cm: float | None = None, suggested_target_raw: int | None = None) -> None:
         self._plot_suggested_z_cm = suggested_z_cm
@@ -4295,19 +4677,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
         if self._scan_worker is not None and self._scan_worker.isRunning():
-            self._close_after_cleanup = True
-            self._scan_worker.request_stop()
-            self._append('Stopping the scan; waiting for verified lift cleanup before closing.')
+            if not self._close_after_cleanup:
+                self._close_after_cleanup = True
+                self._scan_worker.request_stop()
+                self._append('Stopping the scan and checking that the lift has stopped.')
             event.ignore()
             return
-        if self._station_outputs_held():
-            try:
-                self._release_vacuum_station()
-            except Exception as exc:
-                self._append('Close waits for held station recovery: ' + str(exc))
-                if self._station_outputs_held():
-                    event.ignore()
-                    return
+        self._close_after_cleanup = True
+        self._close_guard.handle_close(event)
+        if not event.isAccepted():
+            return
         try:
             self._settings = UpDownSettings(
                 motor_port=self.motor_port_combo.currentText().strip(),
@@ -4327,23 +4706,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 scan_half_range_cm=float(self.scan_half_range_spin.value()),
                 scan_step_cm=float(self.scan_step_spin.value()),
                 scan_settle_s=float(self.scan_settle_spin.value()),
-                vacuum_enabled=bool(self.vacuum_toggle_btn.isChecked()),
+                vacuum_enabled=self._station_outputs_held(),
             )
             save_settings(self._settings)
-        except Exception:
-            pass
-        try:
-            self.controller.disconnect()
-        except Exception:
-            pass
-        try:
-            self.squid.disconnect()
-        except Exception:
-            pass
-        try:
-            self.vacuum.disconnect()
-        except Exception:
-            pass
+        except Exception as exc:
+            self._append(f'Could not save Up/Down settings. {exc}')
         super().closeEvent(event)
 
 
