@@ -964,9 +964,19 @@ class RawSquidClient:
 
     def _send(self, command: str) -> None:
         port = self._require_serial()
-        payload = f"\r{command}\r".encode("ascii", errors="ignore")
-        port.write(payload)
-        port.flush()
+        port.rts = True
+        port.reset_output_buffer()
+        paced = command.startswith("D")
+        if paced:
+            frames = [b"\r", *(f"{char}\r".encode("ascii") for char in command)]
+        else:
+            frames = [f"\r{command}\r".encode("ascii")]
+        for payload in frames:
+            if port.write(payload) != len(payload):
+                raise SquidCommunicationError(f"Short SQUID write for {command!r}.")
+            port.flush()
+            if paced:
+                time.sleep(0.15)
 
     def _read_response(self, timeout_s: float = 1.0) -> str:
         port = self._require_serial()
@@ -987,7 +997,10 @@ class RawSquidClient:
             raise SquidCommunicationError(
                 f"Timed out waiting for a terminated SQUID response.{detail}"
             )
-        return chunks.decode("ascii", errors="ignore").strip()
+        try:
+            return chunks.decode("ascii").strip()
+        except UnicodeDecodeError as exc:
+            raise SquidCommunicationError("SQUID response is not ASCII.") from exc
 
     def _query_float(self, command: str) -> float:
         return self._query_value(command)[0]
@@ -1000,10 +1013,13 @@ class RawSquidClient:
         self._require_serial().reset_input_buffer()
         self._send(command)
         response = self._read_response(self.reply_timeout_s)
-        match = FLOAT_RE.search(response)
+        match = FLOAT_RE.match(response)
         if not match:
             raise SquidCommunicationError(f"No numeric value in SQUID response for {command!r}: {response!r}")
-        return float(match.group(0)), response
+        value = float(match.group(0))
+        if not math.isfinite(value):
+            raise SquidCommunicationError(f"Non-finite SQUID response for {command!r}: {response!r}")
+        return value, response
 
     # -- Atomic 2G 581 operations -----------------------------------------
     #
@@ -1199,7 +1215,6 @@ class VacuumController:
             stopbits=serial.STOPBITS_ONE,
             timeout=0.30,
             write_timeout=0.30,
-            dsrdtr=True,
         )
         self._serial.reset_input_buffer()
         self._serial.reset_output_buffer()
@@ -1239,7 +1254,7 @@ class VacuumController:
         self._last_command = str(command)
         self._emit_trace("TX", command, "vacuum command")
 
-    def _read_response(self, timeout_s: float = 0.35) -> str:
+    def _read_response(self, timeout_s: float = 0.30) -> str:
         port = self._require_serial()
         deadline = time.monotonic() + timeout_s
         chunks = bytearray()
