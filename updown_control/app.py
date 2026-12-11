@@ -42,7 +42,7 @@ from rapidpy_common.ui import apply_card_shadow, apply_window_bounds_guard, load
 from rapidpy_common.resources import asset_directory  # noqa: E402
 from rapidpy_common.hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path
 from rapidpy_common.motor_diagnostic_safety import motor_diagnostic_operation, recover_motor_diagnostic
-from rapidpy_common.vacuum_diagnostic_safety import VacuumHoldSession, vacuum_binding
+from rapidpy_common.vacuum_diagnostic_safety import VacuumHoldSession, vacuum_binding, vacuum_serial_acknowledged
 
 
 APP_SETTINGS_PATH = Path.home() / ".rapidpy_updown_settings.json"
@@ -1741,7 +1741,7 @@ class VacuumController:
                     break
                 continue
             chunks.extend(byte)
-        response = chunks.decode("ascii", errors="ignore").strip()
+        response = chunks.decode("ascii", errors="replace").strip()
         if not terminated or not response:
             detail = f"partial reply {response!r}" if response else "no reply"
             error = VacuumCommunicationError(
@@ -1765,28 +1765,23 @@ class VacuumController:
         self._read_response()
 
     def set_motor_power(self, enabled: bool) -> None:
-        if enabled:
-            self._send_command("E")
-            self._send_command("10MFF")
-            self._read_response()
-            self._motor_powered = True
-        else:
-            self._send_command("D")
-            self._send_command("10M00")
-            self._read_response()
-            self._motor_powered = False
+        self._set_output('pump', enabled, ('E', '10MFF') if enabled else ('D', '10M00'))
+        self._motor_powered = enabled
 
     def set_valve_connect(self, enabled: bool) -> None:
-        if enabled:
-            self._send_command("O")
-            self._send_command("10VFF")
-            self._read_response()
-            self._valve_connected = True
-        else:
-            self._send_command("C")
-            self._send_command("10V00")
-            self._read_response()
-            self._valve_connected = False
+        self._set_output('valve', enabled, ('O', '10VFF') if enabled else ('C', '10V00'))
+        self._valve_connected = enabled
+
+    def _set_output(self, output, enabled, commands):
+        # VB6 reads one CR-terminated reply after the second command. Require
+        # positive acknowledgement before treating that command as successful.
+        for command in commands:
+            self._send_command(command)
+        reply = self._read_response()
+        if not vacuum_serial_acknowledged(output, enabled, self._acknowledgements[-1]):
+            error = f'Vacuum reply {reply!r} did not positively acknowledge {output} {"ON" if enabled else "OFF"}.'
+            self._emit_trace('ERROR', reply, error)
+            raise VacuumCommunicationError(error)
 
     def set_enabled(self, enabled: bool) -> None:
         if enabled:
