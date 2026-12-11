@@ -1254,7 +1254,7 @@ class VacuumController:
         self._last_command = str(command)
         self._emit_trace("TX", command, "vacuum command")
 
-    def _read_response(self, timeout_s: float = 0.30) -> str:
+    def _read_response(self, timeout_s: float = 0.35) -> str:  # VB6 waits 0.30 s but ignores a timeout; this path raises, so keep margin
         port = self._require_serial()
         deadline = time.monotonic() + timeout_s
         chunks = bytearray()
