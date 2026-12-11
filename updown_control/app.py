@@ -32,7 +32,13 @@ def _bootstrap_common_imports() -> None:
 
 _bootstrap_common_imports()
 from rapidpy_common.hardware import HardwareError, MotorAxisConfig, MotorControllerConfig, MotorSerialClient, MoveResult  # noqa: E402
-from rapidpy_common.ui import apply_card_shadow, apply_liquid_glass_theme, apply_window_bounds_guard, set_app_icon  # noqa: E402
+from rapidpy_common.glass import (  # noqa: E402
+    GLASS,
+    apply_glass_shadow,
+    apply_glassmorphism_theme,
+    install_glass_shell,
+)
+from rapidpy_common.ui import apply_card_shadow, apply_window_bounds_guard, load_app_icon, set_app_icon  # noqa: E402
 from rapidpy_common.resources import asset_directory  # noqa: E402
 from rapidpy_common.hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path
 from rapidpy_common.motor_diagnostic_safety import motor_diagnostic_operation, recover_motor_diagnostic
@@ -46,6 +52,389 @@ HIGH_SPEED_CONFIRM_CM_PER_SEC = 10.0
 DEFAULT_MANUAL_SPEED_CM_PER_SEC = 1.0
 POSITION_TOLERANCE_COUNTS = 150
 FLOAT_RE = re.compile(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
+COMPACT_LAYOUT_THRESHOLD = 1200
+
+_SEMANTIC_PREFIXES: dict[str, str] = {
+    "neutral": "STATUS",
+    "ready": "READY",
+    "active": "ACTIVE",
+    "warning": "WARNING",
+    "error": "ERROR",
+    "unavailable": "UNAVAILABLE",
+    "simulated": "SIMULATED",
+}
+
+
+def _repolish(widget: QtWidgets.QWidget) -> None:
+    style = widget.style()
+    style.unpolish(widget)
+    style.polish(widget)
+    widget.update()
+
+
+def _set_semantic_chip(
+    label: QtWidgets.QLabel,
+    text: str,
+    level: str = "neutral",
+    *,
+    accessible_name: str | None = None,
+    object_name: str = "statusChip",
+    show_prefix: bool = True,
+) -> None:
+    """Display state with an explicit textual prefix plus semantic colour."""
+    normalized = level if level in _SEMANTIC_PREFIXES else "neutral"
+    prefix = _SEMANTIC_PREFIXES[normalized]
+    message = str(text).strip() or "Idle"
+    visible = f"{prefix} — {message}" if show_prefix else message
+    style_changed = label.objectName() != object_name or label.property("status") != normalized
+    if style_changed:
+        label.setObjectName(object_name)
+        label.setProperty("status", normalized)
+    label.setText(visible)
+    if accessible_name:
+        label.setAccessibleName(accessible_name)
+    label.setAccessibleDescription(f"{prefix.title()} state: {message}")
+    if style_changed:
+        _repolish(label)
+
+
+UPDOWN_GLASS_QSS = f"""
+QMainWindow#updownWindow QWidget#glassBackdrop QFrame#glassHeader {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(255, 255, 255, 0.88), stop:1 rgba(255, 250, 248, 0.72));
+    border: 1px solid rgba(122, 2, 25, 0.20);
+    border-radius: 16px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#glassHeaderTitle {{
+    color: {GLASS.maroon_dark};
+    font-size: 19px;
+    font-weight: 780;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#glassHeaderSubtitle {{
+    color: {GLASS.muted};
+    font-size: 11px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QFrame#card {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(255, 255, 255, 0.84), stop:1 rgba(255, 252, 250, 0.66));
+    border: 1px solid rgba(255, 255, 255, 0.92);
+    border-bottom-color: rgba(122, 2, 25, 0.16);
+    border-radius: 16px;
+    margin: 0px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QFrame#livePanel {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 rgba(255, 255, 255, 0.72), stop:1 rgba(255, 248, 244, 0.50));
+    border: 1px solid rgba(122, 2, 25, 0.14);
+    border-radius: 13px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QFrame#liveHeroCard {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(255, 255, 255, 0.94), stop:1 rgba(255, 246, 242, 0.78));
+    border: 1px solid rgba(122, 2, 25, 0.24);
+    border-left: 4px solid {GLASS.maroon};
+    border-radius: 12px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QFrame#kpiTile {{
+    background: rgba(255, 255, 255, 0.76);
+    border: 1px solid rgba(122, 2, 25, 0.14);
+    border-radius: 10px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QWidget#columnHost,
+QMainWindow#updownWindow QWidget#glassBackdrop QWidget#layoutWrapper {{
+    background: transparent;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#consoleTitle {{
+    color: {GLASS.maroon_dark};
+    font-size: 13.5px;
+    font-weight: 760;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#sectionEyebrow {{
+    color: {GLASS.maroon};
+    font-size: 10px;
+    font-weight: 760;
+    letter-spacing: 0.8px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#subtitle,
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#compactSubtitle {{
+    color: {GLASS.muted};
+    font-size: 10.5px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#kpiCaption {{
+    color: {GLASS.muted};
+    font-size: 9.5px;
+    font-weight: 680;
+    letter-spacing: 0.4px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#heroPosition {{
+    color: {GLASS.maroon_dark};
+    font-family: "Segoe UI", Consolas, monospace;
+    font-size: 19px;
+    font-weight: 800;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#heroPosition[status="ready"] {{
+    color: #14532d;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#heroPosition[status="error"] {{
+    color: #891d21;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#heroCm {{
+    color: {GLASS.ink};
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 13.5px;
+    font-weight: 720;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#heroRaw {{
+    color: {GLASS.muted};
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#valuePill {{
+    background: rgba(255, 255, 255, 0.84);
+    border: 1px solid rgba(122, 2, 25, 0.16);
+    border-radius: 9px;
+    padding: 3px 6px;
+    color: {GLASS.ink};
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 10.2px;
+    font-weight: 700;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#statusChip {{
+    background: rgba(255, 255, 255, 0.78);
+    border: 1px solid rgba(73, 59, 62, 0.24);
+    border-radius: 9px;
+    padding: 4px 9px;
+    color: #493b3e;
+    font-size: 10.5px;
+    font-weight: 700;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#statusChip[status="ready"] {{
+    color: #14532d;
+    background: rgba(220, 252, 231, 0.88);
+    border-color: rgba(21, 128, 61, 0.45);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#statusChip[status="active"] {{
+    color: #713f12;
+    background: rgba(254, 249, 195, 0.90);
+    border-color: rgba(202, 138, 4, 0.50);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#statusChip[status="warning"] {{
+    color: #7c2d12;
+    background: rgba(255, 237, 213, 0.92);
+    border-color: rgba(180, 83, 9, 0.50);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#statusChip[status="error"],
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#statusChip[status="unavailable"] {{
+    color: #7f1d1d;
+    background: rgba(254, 226, 226, 0.92);
+    border-color: rgba(185, 28, 28, 0.50);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#statusChip[status="simulated"] {{
+    color: #4c1d95;
+    background: rgba(237, 233, 254, 0.92);
+    border-color: rgba(109, 40, 217, 0.45);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#tableHint {{
+    color: #4d3f3c;
+    background: rgba(255, 252, 248, 0.76);
+    border: 1px solid rgba(122, 2, 25, 0.12);
+    border-radius: 8px;
+    padding: 4px 7px;
+    font-size: 10px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#safetyBanner {{
+    color: #51360d;
+    background: rgba(255, 247, 224, 0.86);
+    border: 1px solid rgba(212, 150, 24, 0.42);
+    border-left: 3px solid #c98a12;
+    border-radius: 8px;
+    padding: 4px 8px;
+    font-size: 10px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#safetyBanner[faultActive="true"],
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#safetyBanner[status="error"] {{
+    color: #7f1d1d;
+    background: rgba(254, 226, 226, 0.92);
+    border: 1px solid rgba(185, 28, 28, 0.50);
+    border-left: 3px solid #b91c1c;
+    font-weight: 680;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#tableHint[status="ready"] {{
+    color: #14532d;
+    background: rgba(220, 252, 231, 0.72);
+    border-color: rgba(21, 128, 61, 0.34);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#tableHint[status="active"] {{
+    color: #713f12;
+    background: rgba(254, 249, 195, 0.80);
+    border-color: rgba(202, 138, 4, 0.40);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#tableHint[status="warning"] {{
+    color: #7c2d12;
+    background: rgba(255, 243, 212, 0.88);
+    border-color: rgba(180, 83, 9, 0.42);
+    border-left: 3px solid #b87b12;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#tableHint[faultActive="true"],
+QMainWindow#updownWindow QWidget#glassBackdrop QLabel#tableHint[status="error"] {{
+    color: #7f1d1d;
+    background: rgba(254, 226, 226, 0.90);
+    border: 1px solid rgba(185, 28, 28, 0.48);
+    border-left: 3px solid #b91c1c;
+    font-weight: 660;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton {{
+    min-height: 24px;
+    padding: 4px 10px;
+    border-radius: 9px;
+    font-size: 11px;
+    font-weight: 600;
+    color: {GLASS.ink};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(255, 255, 255, 0.94), stop:1 rgba(250, 245, 242, 0.80));
+    border: 1px solid rgba(122, 2, 25, 0.28);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton:hover {{
+    background: rgba(255, 255, 255, 1.0);
+    border-color: rgba(122, 2, 25, 0.52);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton:pressed {{
+    background: rgba(242, 228, 224, 0.96);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton:focus {{
+    border: 2px solid {GLASS.maroon};
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton:disabled {{
+    color: rgba(56, 46, 48, 0.45);
+    background: rgba(255, 255, 255, 0.42);
+    border: 1px dashed rgba(122, 2, 25, 0.20);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton#accent {{
+    color: #fff9eb;
+    font-weight: 700;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {GLASS.maroon}, stop:1 {GLASS.maroon_dark});
+    border: 1px solid rgba(76, 0, 16, 0.78);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton#accent:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #940422, stop:1 #5d0013);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton#accent:disabled {{
+    color: rgba(255, 255, 255, 0.65);
+    background: rgba(122, 2, 25, 0.35);
+    border: 1px solid rgba(122, 2, 25, 0.25);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton#secondaryTint {{
+    color: {GLASS.maroon_dark};
+    background: rgba(253, 181, 21, 0.24);
+    border: 1px solid rgba(180, 120, 10, 0.48);
+    font-weight: 680;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton#secondaryTint:hover {{
+    background: rgba(253, 181, 21, 0.40);
+    border-color: rgba(122, 2, 25, 0.48);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton#danger {{
+    color: #ffffff;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #c62828, stop:1 #8e1518);
+    border: 1px solid rgba(127, 29, 29, 0.85);
+    font-weight: 740;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton#danger:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #d93025, stop:1 #9f1b1e);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton#danger:disabled {{
+    color: rgba(127, 29, 29, 0.50);
+    background: rgba(254, 226, 226, 0.55);
+    border: 1px dashed rgba(185, 28, 28, 0.30);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton#recoveryBtn {{
+    color: #6b2b0a;
+    background: rgba(255, 240, 214, 0.90);
+    border: 1px solid rgba(180, 90, 15, 0.50);
+    font-weight: 680;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton#recoveryBtn:hover {{
+    background: rgba(255, 230, 186, 0.98);
+    border-color: rgba(154, 52, 18, 0.65);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton[vacuumActive="true"] {{
+    color: #ffffff;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1d7a53, stop:1 #145338);
+    border: 1px solid rgba(20, 83, 56, 0.85);
+    font-weight: 720;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPushButton[vacuumActive="true"]:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #238f62, stop:1 #186444);
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QSpinBox,
+QMainWindow#updownWindow QWidget#glassBackdrop QDoubleSpinBox,
+QMainWindow#updownWindow QWidget#glassBackdrop QLineEdit,
+QMainWindow#updownWindow QWidget#glassBackdrop QComboBox {{
+    min-height: 24px;
+    padding: 3px 7px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.92);
+    border: 1px solid rgba(122, 2, 25, 0.24);
+    font-size: 11px;
+    color: {GLASS.ink};
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QSpinBox,
+QMainWindow#updownWindow QWidget#glassBackdrop QDoubleSpinBox {{
+    padding: 2px 22px 2px 6px;
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 10.5px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QComboBox {{
+    padding-right: 26px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QComboBox::drop-down {{
+    width: 22px;
+    margin: 2px;
+    border-radius: 6px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QAbstractSpinBox::up-button,
+QMainWindow#updownWindow QWidget#glassBackdrop QAbstractSpinBox::down-button {{
+    width: 18px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QAbstractSpinBox::up-button {{
+    margin: 3px 3px 1px 0px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QAbstractSpinBox::down-button {{
+    margin: 1px 3px 3px 0px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QAbstractSpinBox::up-arrow,
+QMainWindow#updownWindow QWidget#glassBackdrop QAbstractSpinBox::down-arrow {{
+    width: 10px;
+    height: 10px;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QPlainTextEdit#console {{
+    background: rgba(34, 24, 28, 0.90);
+    color: #fff2ce;
+    border-radius: 11px;
+    border: 1px solid rgba(253, 181, 21, 0.30);
+    padding: 7px 8px;
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 10.5px;
+    selection-background-color: {GLASS.maroon};
+    selection-color: #ffffff;
+}}
+QMainWindow#updownWindow QWidget#glassBackdrop QFrame#divider {{
+    background: rgba(122, 2, 25, 0.14);
+    max-height: 1px;
+    min-height: 1px;
+}}
+QMainWindow#updownWindow QStatusBar {{
+    background: rgba(255, 252, 248, 0.84);
+    border-top: 1px solid rgba(122, 2, 25, 0.16);
+    color: {GLASS.ink};
+    font-size: 11px;
+    padding: 2px 10px;
+}}
+QMainWindow#updownWindow QStatusBar::item {{
+    border: none;
+}}
+"""
 
 
 @dataclass(slots=True)
@@ -357,8 +746,10 @@ class VerticalProfileWidget(QtWidgets.QWidget):
         self._suggested_target_raw: int | None = None
         self._hit_regions: list[tuple[QtCore.QRectF, str, str, int]] = []
         self._selected_target_key: str | None = None
-        self.setMinimumHeight(560)
+        self.setMinimumHeight(260)
         self.setMouseTracking(True)
+        self.setAccessibleName("Magnetometer Z vertical profile and embedded Z-scan plot")
+        self.setToolTip("Click any bore marker to load its raw target; double-click to move there.")
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
 
     def set_profile(self, model: ProfileModel) -> None:
@@ -449,20 +840,24 @@ class VerticalProfileWidget(QtWidgets.QWidget):
 
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        rect = self.rect().adjusted(12, 10, -18, -10)
+        rect = self.rect().adjusted(6, 4, -6, -4)
         painter.fillRect(self.rect(), QtCore.Qt.GlobalColor.transparent)
 
         panel = QtCore.QRectF(rect)
-        painter.setPen(QtCore.Qt.PenStyle.NoPen)
-        painter.setBrush(QtGui.QColor("#fffaf4"))
-        painter.drawRoundedRect(panel, 24, 24)
+        painter.setPen(QtGui.QPen(QtGui.QColor(122, 2, 25, 36), 1.0))
+        painter.setBrush(QtGui.QColor(255, 251, 246, 224))
+        painter.drawRoundedRect(panel, 16, 16)
 
         range_span = float(max(1, model.range_top - model.range_bottom))
-        chart_top = panel.top() + 18
-        chart_bottom = panel.bottom() - 18
-        usable_top = chart_top + 20
-        usable_bottom = chart_bottom - 18
-        center_x = panel.center().x() - 34
+        chart_top = panel.top() + 10
+        chart_bottom = panel.bottom() - 10
+        usable_top = chart_top + 14
+        usable_bottom = chart_bottom - 12
+        panel_w = panel.width()
+        compact_profile = panel_w < 520.0
+        body_w = min(112.0, max(62.0, panel_w * 0.14))
+        right_col_w = min(220.0, max(116.0, panel_w * 0.28))
+        center_x = panel.left() + max(178.0, min(panel_w * 0.50, panel_w - right_col_w - body_w / 2.0 - 20.0))
 
         def to_y(raw_position: float) -> float:
             ratio = (model.range_top - raw_position) / range_span
@@ -474,27 +869,29 @@ class VerticalProfileWidget(QtWidgets.QWidget):
         bottom_margin_raw = max(900, int(abs(bottom_band_raw - top_band_raw) * 0.08))
         outer_top_raw = top_band_raw + top_margin_raw
         outer_bottom_raw = bottom_band_raw - bottom_margin_raw
-        outer_top_y = to_y(outer_top_raw)
-        outer_bottom_y = to_y(outer_bottom_raw)
-        outer_body = QtCore.QRectF(center_x - 68, outer_top_y, 136, max(outer_bottom_y - outer_top_y, 140.0))
-        body_rect = outer_body.adjusted(10, 0, -10, 0)
-        painter.setBrush(QtGui.QColor("#111111"))
-        painter.drawRoundedRect(body_rect, 62, 62)
+        outer_top_y = max(panel.top() + 8.0, to_y(outer_top_raw))
+        outer_bottom_y = min(panel.bottom() - 8.0, to_y(outer_bottom_raw))
+        body_rect = QtCore.QRectF(center_x - body_w / 2.0, outer_top_y, body_w, max(outer_bottom_y - outer_top_y, 120.0))
+        body_radius = min(56.0, body_w / 2.0)
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QColor("#20181a"))
+        painter.drawRoundedRect(body_rect, body_radius, body_radius)
 
-        shell_thickness = 4.5
+        shell_thickness = 4.0
         shield_rect = body_rect.adjusted(shell_thickness, shell_thickness, -shell_thickness, -shell_thickness)
-        shield_radius = max(12.0, body_rect.width() / 2.0 - shell_thickness)
+        shield_radius = max(10.0, body_rect.width() / 2.0 - shell_thickness)
         shield_gradient = QtGui.QLinearGradient(shield_rect.topLeft(), shield_rect.bottomRight())
         shield_gradient.setColorAt(0.0, QtGui.QColor("#fbf5ea"))
         shield_gradient.setColorAt(1.0, QtGui.QColor("#eadfce"))
         painter.setBrush(shield_gradient)
         painter.drawRoundedRect(shield_rect, shield_radius, shield_radius)
 
-        bore_rect = QtCore.QRectF(center_x - 13, outer_top_y + 18, 26, max(outer_bottom_y - outer_top_y - 36, 120.0))
+        bore_half_w = min(13.0, max(9.0, body_w * 0.12))
+        bore_rect = QtCore.QRectF(center_x - bore_half_w, outer_top_y + 16, bore_half_w * 2.0, max(outer_bottom_y - outer_top_y - 32, 100.0))
         painter.setBrush(QtGui.QColor("#2b1d18"))
-        painter.drawRoundedRect(bore_rect, 14, 14)
+        painter.drawRoundedRect(bore_rect, bore_half_w, bore_half_w)
         painter.setBrush(QtGui.QColor("#4a3128"))
-        painter.drawRoundedRect(bore_rect.adjusted(6, 10, -6, -10), 8, 8)
+        painter.drawRoundedRect(bore_rect.adjusted(5, 9, -5, -9), max(5.0, bore_half_w - 5.0), max(5.0, bore_half_w - 5.0))
 
         zone_bands = sorted(model.bands, key=lambda band: band.raw_bottom, reverse=True)
         band_height = 9.0
@@ -510,37 +907,71 @@ class VerticalProfileWidget(QtWidgets.QWidget):
 
         zero_y = to_y(model.zero_raw)
         painter.setPen(QtGui.QPen(QtGui.QColor("#8a6a44"), 1.0, QtCore.Qt.PenStyle.DashLine))
-        painter.drawLine(QtCore.QPointF(bore_rect.left() - 18, zero_y), QtCore.QPointF(bore_rect.right() + 18, zero_y))
+        painter.drawLine(QtCore.QPointF(bore_rect.left() - 14, zero_y), QtCore.QPointF(bore_rect.right() + 14, zero_y))
 
-        holder_top_y = to_y(model.top_switch_raw) + 10
+        holder_top_y = to_y(model.top_switch_raw) + 8
         holder_bottom_y = to_y(model.holder_bottom_raw)
-        holder_rect = QtCore.QRectF(center_x - 5.5, holder_top_y, 11.0, max(holder_bottom_y - holder_top_y - 6.0, 18.0))
+        holder_rect = QtCore.QRectF(center_x - 5.0, holder_top_y, 10.0, max(holder_bottom_y - holder_top_y - 5.0, 16.0))
         painter.setPen(QtGui.QPen(QtGui.QColor("#725243"), 1.0))
         painter.setBrush(QtGui.QColor("#bea48f"))
-        painter.drawRoundedRect(holder_rect, 5.5, 5.5)
+        painter.drawRoundedRect(holder_rect, 5.0, 5.0)
 
         sample_bottom_y = to_y(model.sample_bottom_raw)
-        stage_rect = QtCore.QRectF(center_x - 23.0, sample_bottom_y - 4.5, 46.0, 9.0)
+        stage_w = min(44.0, body_w * 0.42)
+        stage_rect = QtCore.QRectF(center_x - stage_w / 2.0, sample_bottom_y - 4.0, stage_w, 8.0)
         painter.setPen(QtGui.QPen(QtGui.QColor("#31566d"), 1.1))
         painter.setBrush(QtGui.QColor("#7fa2b7"))
-        painter.drawRoundedRect(stage_rect, 4.5, 4.5)
+        painter.drawRoundedRect(stage_rect, 4.0, 4.0)
+
+        label_height = min(46.0, max(32.0, panel.height() / 11.4))
+        gap = 5.0 if panel.height() < 460.0 else 7.0
+        left_indicators = [indicator for indicator in model.indicators if indicator.side == "left"]
+        right_entries: list[tuple[str, object, float]] = [
+            ("indicator", indicator, float(indicator.raw_position)) for indicator in model.indicators if indicator.side != "left"
+        ]
+        right_entries.extend(("band", band, float(band.raw_bottom)) for band in model.bands)
+        right_entries.sort(key=lambda item: item[2], reverse=True)
+        left_indicators.sort(key=lambda indicator: indicator.raw_position, reverse=True)
+
+        left_targets = [to_y(indicator.raw_position) - label_height / 2.0 for indicator in left_indicators]
+        right_targets = [to_y(position) - label_height / 2.0 for _, _, position in right_entries]
+        left_y = self._adjust_label_positions(left_targets, panel.top() + 6, panel.bottom() - label_height - 6, label_height + gap)
+        right_y = self._adjust_label_positions(right_targets, panel.top() + 6, panel.bottom() - label_height - 6, label_height + gap)
+        left_clearance_top = (max(left_y) + label_height + 8.0) if left_y else (panel.top() + 14.0)
 
         measurement_band = model.bands[-1] if model.bands else None
         if measurement_band is not None:
             measurement_y = to_y(measurement_band.raw_bottom)
-            plot_left = panel.left() + 24.0
-            plot_right = body_rect.left() - 10.0
-            plot_width = max(208.0, plot_right - plot_left)
-            plot_height = min(
-                438.0,
-                max(344.0, abs(to_y(measurement_band.raw_top) - measurement_y) * 5.5),
-            )
+            plot_left = panel.left() + 8.0
+            plot_right = body_rect.left() - 12.0
+            plot_width = max(124.0, plot_right - plot_left)
+            available_plot_h = max(130.0, panel.bottom() - 8.0 - left_clearance_top)
+            plot_height = min(available_plot_h, min(390.0, max(160.0, available_plot_h * 0.94)))
+            desired_top = measurement_y - plot_height / 2.0
             plot_top = min(
-                max(measurement_y - plot_height / 2.0, panel.top() + 84.0),
-                panel.bottom() - plot_height - 24.0,
+                max(desired_top, left_clearance_top),
+                panel.bottom() - plot_height - 8.0,
             )
             plot_rect = QtCore.QRectF(plot_left, plot_top, plot_width, plot_height)
-            plot_inner = plot_rect.adjusted(38.0, 10.0, -6.0, -26.0)
+
+            painter.setPen(QtGui.QPen(QtGui.QColor(122, 2, 25, 42), 1.0))
+            painter.setBrush(QtGui.QColor(255, 255, 255, 224))
+            painter.drawRoundedRect(plot_rect, 11, 11)
+
+            plot_title_font = QtGui.QFont(self.font())
+            plot_title_font.setPointSizeF(max(7.2, plot_title_font.pointSizeF() - (0.9 if compact_profile else 0.5)))
+            plot_title_font.setBold(True)
+            painter.setFont(plot_title_font)
+            painter.setPen(QtGui.QColor("#5d0013"))
+            plot_title_text = "Z-Scan Profile" if plot_width < 190.0 else "Z-Scan Moment Profile"
+            painter.drawText(
+                QtCore.QRectF(plot_rect.left() + 8.0, plot_rect.top() + 4.0, plot_rect.width() - 14.0, 14.0),
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                plot_title_text,
+            )
+
+            left_axis_pad = 58.0 if plot_width >= 180.0 else 53.0
+            plot_inner = plot_rect.adjusted(left_axis_pad, 22.0, -9.0, -32.0)
 
             moments = [point.moment_emu for point in self._scan_points]
             x_min = min(moments, default=0.0)
@@ -564,12 +995,12 @@ class VerticalProfileWidget(QtWidgets.QWidget):
                     plot_inner.top() + y_ratio * plot_inner.height(),
                 )
 
-            connector_anchor = QtCore.QPointF(body_rect.left() - 4.0, measurement_y)
-            painter.setPen(QtGui.QPen(QtGui.QColor(180, 143, 103, 184), 1.05))
-            painter.drawLine(plot_inner.topRight(), connector_anchor)
-            painter.drawLine(plot_inner.bottomRight(), connector_anchor)
+            connector_anchor = QtCore.QPointF(body_rect.left() - 3.0, measurement_y)
+            painter.setPen(QtGui.QPen(QtGui.QColor(180, 143, 103, 160), 1.0, QtCore.Qt.PenStyle.DashLine))
+            painter.drawLine(plot_rect.topRight(), connector_anchor)
+            painter.drawLine(plot_rect.bottomRight(), connector_anchor)
 
-            grid_pen = QtGui.QPen(QtGui.QColor(145, 124, 112, 52), 0.9)
+            grid_pen = QtGui.QPen(QtGui.QColor(145, 124, 112, 58), 0.9)
             for fraction in (0.0, 0.25, 0.5, 0.75, 1.0):
                 y_line = plot_inner.top() + fraction * plot_inner.height()
                 painter.setPen(grid_pen)
@@ -579,44 +1010,47 @@ class VerticalProfileWidget(QtWidgets.QWidget):
                 painter.setPen(grid_pen)
                 painter.drawLine(QtCore.QPointF(x_line, plot_inner.top()), QtCore.QPointF(x_line, plot_inner.bottom()))
 
-            painter.setPen(QtGui.QPen(QtGui.QColor("#6f5a52"), 1.05))
+            painter.setPen(QtGui.QPen(QtGui.QColor("#5f5154"), 1.1))
             painter.drawLine(plot_inner.bottomLeft(), plot_inner.topLeft())
             painter.drawLine(plot_inner.bottomLeft(), plot_inner.bottomRight())
 
             axis_font = QtGui.QFont(self.font())
-            axis_font.setPointSizeF(max(7.2, axis_font.pointSizeF() - 0.7))
+            axis_font.setPointSizeF(max(6.8, axis_font.pointSizeF() - (1.4 if compact_profile else 1.0)))
             painter.setFont(axis_font)
-            painter.setPen(QtGui.QColor("#6f5a52"))
+            painter.setPen(QtGui.QColor("#493b3e"))
+            tick_left = plot_rect.left() + 14.0
+            tick_w = max(24.0, plot_inner.left() - tick_left - 4.0)
             painter.drawText(
-                QtCore.QRectF(plot_inner.left() - 36, plot_inner.top() - 4, 32, 12),
+                QtCore.QRectF(tick_left, plot_inner.top() - 6.0, tick_w, 12.0),
                 QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
                 f"{y_max:+.2f}",
             )
             painter.drawText(
-                QtCore.QRectF(plot_inner.left() - 36, plot_inner.bottom() - 8, 32, 12),
+                QtCore.QRectF(tick_left, plot_inner.bottom() - 6.0, tick_w, 12.0),
                 QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
                 f"{y_min:+.2f}",
             )
             painter.drawText(
-                QtCore.QRectF(plot_inner.left() - 6, plot_inner.bottom() + 6, 20, 12),
+                QtCore.QRectF(plot_inner.left() - 2.0, plot_inner.bottom() + 3.0, 44.0, 12.0),
                 QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
                 f"{x_min:.1f}",
             )
             painter.drawText(
-                QtCore.QRectF(plot_inner.right() - 20, plot_inner.bottom() + 6, 28, 12),
+                QtCore.QRectF(plot_inner.right() - 52.0, plot_inner.bottom() + 3.0, 54.0, 12.0),
                 QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
                 f"{x_max:.1f}",
             )
+            painter.setPen(QtGui.QColor("#261e21"))
             painter.drawText(
-                QtCore.QRectF(plot_inner.left(), plot_inner.bottom() + 18, plot_inner.width(), 12),
+                QtCore.QRectF(plot_inner.left(), plot_inner.bottom() + 16.0, plot_inner.width(), 13.0),
                 QtCore.Qt.AlignmentFlag.AlignHCenter | QtCore.Qt.AlignmentFlag.AlignVCenter,
                 "Moment (emu)",
             )
             painter.save()
-            painter.translate(plot_rect.left() + 10, plot_inner.center().y())
+            painter.translate(plot_rect.left() + 7.0, plot_inner.center().y())
             painter.rotate(-90)
             painter.drawText(
-                QtCore.QRectF(-plot_inner.height() / 2.0, -10.0, plot_inner.height(), 12.0),
+                QtCore.QRectF(-plot_inner.height() / 2.0, -6.5, plot_inner.height(), 13.0),
                 QtCore.Qt.AlignmentFlag.AlignHCenter | QtCore.Qt.AlignmentFlag.AlignVCenter,
                 "Z position (cm)",
             )
@@ -629,55 +1063,77 @@ class VerticalProfileWidget(QtWidgets.QWidget):
                 polyline.moveTo(first_point)
                 for point in ordered_points[1:]:
                     polyline.lineTo(to_plot(point.moment_emu, point.z_cm))
-                painter.setPen(QtGui.QPen(QtGui.QColor("#7a0219"), 1.9))
+                painter.setPen(QtGui.QPen(QtGui.QColor("#7a0219"), 2.0))
                 painter.drawPath(polyline)
-                painter.setBrush(QtGui.QColor("#ffca3a"))
-                painter.setPen(QtGui.QPen(QtGui.QColor("#7a0219"), 0.9))
+                painter.setBrush(QtGui.QColor("#fdb515"))
+                painter.setPen(QtGui.QPen(QtGui.QColor("#7a0219"), 1.0))
                 for point in ordered_points:
-                    painter.drawEllipse(to_plot(point.moment_emu, point.z_cm), 2.8, 2.8)
+                    painter.drawEllipse(to_plot(point.moment_emu, point.z_cm), 3.0, 3.0)
             else:
-                painter.setPen(QtGui.QColor(111, 90, 82, 140))
-                painter.drawText(plot_inner, QtCore.Qt.AlignmentFlag.AlignCenter, "No scan")
+                painter.setPen(QtGui.QColor(95, 81, 84, 150))
+                painter.drawText(plot_inner, QtCore.Qt.AlignmentFlag.AlignCenter, "No scan data")
 
             if self._suggested_z_cm is not None and y_min <= self._suggested_z_cm <= y_max:
                 suggested_y = to_plot(x_min, self._suggested_z_cm).y()
-                painter.setPen(QtGui.QPen(QtGui.QColor("#31566d"), 1.15, QtCore.Qt.PenStyle.DashLine))
+                painter.setPen(QtGui.QPen(QtGui.QColor("#0f766e"), 1.3, QtCore.Qt.PenStyle.DashLine))
                 painter.drawLine(
                     QtCore.QPointF(plot_inner.left(), suggested_y),
                     QtCore.QPointF(plot_inner.right(), suggested_y),
                 )
-                painter.setPen(QtGui.QColor("#31566d"))
+                painter.setPen(QtGui.QColor("#0f766e"))
                 painter.drawText(
-                    QtCore.QRectF(plot_inner.left() + 4, suggested_y - 14, plot_inner.width() - 8, 12),
+                    QtCore.QRectF(plot_inner.left() + 4, suggested_y - 13, plot_inner.width() - 8, 12),
                     QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
                     "Opt",
                 )
 
-        label_height = 64.0
-        gap = 10.0
-        left_indicators = [indicator for indicator in model.indicators if indicator.side == "left"]
-        right_entries: list[tuple[str, object, float]] = [
-            ("indicator", indicator, float(indicator.raw_position)) for indicator in model.indicators if indicator.side != "left"
-        ]
-        right_entries.extend(("band", band, float(band.raw_bottom)) for band in model.bands)
-        right_entries.sort(key=lambda item: item[2], reverse=True)
-        left_indicators.sort(key=lambda indicator: indicator.raw_position, reverse=True)
-
-        left_targets = [to_y(indicator.raw_position) - label_height / 2.0 for indicator in left_indicators]
-        right_targets = [to_y(position) - label_height / 2.0 for _, _, position in right_entries]
-        left_y = self._adjust_label_positions(left_targets, panel.top() + 6, panel.bottom() - label_height - 6, label_height + gap)
-        right_y = self._adjust_label_positions(right_targets, panel.top() + 6, panel.bottom() - label_height - 6, label_height + gap)
-
         title_font = QtGui.QFont(self.font())
-        title_font.setPointSizeF(max(8.0, title_font.pointSizeF() - 0.2))
+        title_font.setPointSizeF(max(7.0, title_font.pointSizeF() - (1.2 if compact_profile else 0.5)))
         title_font.setBold(True)
-        value_font = QtGui.QFont(title_font)
-        value_font.setBold(False)
-        value_font.setPointSizeF(title_font.pointSizeF() + 0.2)
+        value_font = QtGui.QFont("Consolas")
+        value_font.setPointSizeF(max(7.0, title_font.pointSizeF() - 0.1))
 
         def register_target(key: str, label: str, raw_position: int, *rects: QtCore.QRectF) -> None:
             for rect_value in rects:
                 self._hit_regions.append((QtCore.QRectF(rect_value), key, label, int(raw_position)))
+
+        def _draw_callout_chip(
+            label_rect: QtCore.QRectF,
+            accent_color: QtGui.QColor,
+            title_text: str,
+            value_text: str,
+            text_align: QtCore.Qt.AlignmentFlag,
+            is_selected: bool,
+            accent_on_right: bool = False,
+        ) -> None:
+            painter.setPen(QtGui.QPen(QtGui.QColor("#7a0219") if is_selected else QtGui.QColor(122, 2, 25, 44), 1.8 if is_selected else 1.0))
+            painter.setBrush(QtGui.QColor(255, 250, 246, 246) if is_selected else QtGui.QColor(255, 255, 255, 236))
+            painter.drawRoundedRect(label_rect, 8, 8)
+            bar_w = 3.0
+            bar_x = (label_rect.right() - bar_w - 1.5) if accent_on_right else (label_rect.left() + 1.5)
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(accent_color)
+            painter.drawRoundedRect(QtCore.QRectF(bar_x, label_rect.top() + 4.0, bar_w, max(8.0, label_rect.height() - 8.0)), 1.5, 1.5)
+            mid_y = label_rect.top() + label_rect.height() * 0.50
+            left_pad = 6.0 if accent_on_right else 9.0
+            right_pad = 9.0 if accent_on_right else 6.0
+            text_w = max(24.0, label_rect.width() - left_pad - right_pad)
+            title_fm = QtGui.QFontMetricsF(title_font)
+            display_title = title_fm.elidedText(title_text, QtCore.Qt.TextElideMode.ElideRight, text_w)
+            painter.setPen(QtGui.QColor("#261e21"))
+            painter.setFont(title_font)
+            painter.drawText(
+                QtCore.QRectF(label_rect.left() + left_pad, label_rect.top() + 2.0, text_w, mid_y - label_rect.top() - 1.0),
+                text_align,
+                display_title,
+            )
+            painter.setPen(QtGui.QColor("#5f5154"))
+            painter.setFont(value_font)
+            painter.drawText(
+                QtCore.QRectF(label_rect.left() + left_pad, mid_y, text_w, label_rect.bottom() - mid_y - 2.0),
+                text_align,
+                value_text,
+            )
 
         def draw_indicator(indicator: ProfileIndicator, y_value: float, label_y: float) -> None:
             key = f"indicator:{indicator.label}"
@@ -685,15 +1141,19 @@ class VerticalProfileWidget(QtWidgets.QWidget):
             color = QtGui.QColor(indicator.color)
             if indicator.side == "left":
                 anchor_x = center_x - indicator.bar_half_width
-                tick_end = body_rect.left() - 18
-                label_rect = QtCore.QRectF(panel.left() + 8, label_y, tick_end - panel.left() - 16, label_height)
-                line_end = label_rect.right() + 4
+                tick_end = body_rect.left() - 10
+                max_avail = max(96.0, tick_end - panel.left() - 14.0)
+                chip_w = min(210.0, max_avail)
+                label_rect = QtCore.QRectF(max(panel.left() + 8.0, tick_end - chip_w - 6.0), label_y, chip_w, label_height)
+                line_end = label_rect.right() + 2
                 text_align = QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
             else:
                 anchor_x = center_x + indicator.bar_half_width
-                tick_end = body_rect.right() + 18
-                label_rect = QtCore.QRectF(tick_end + 14, label_y, panel.right() - tick_end - 22, label_height)
-                line_end = label_rect.left() - 4
+                tick_end = body_rect.right() + 10
+                max_avail = max(106.0, panel.right() - tick_end - 14.0)
+                chip_w = min(228.0, max_avail)
+                label_rect = QtCore.QRectF(tick_end + 6.0, label_y, chip_w, label_height)
+                line_end = label_rect.left() - 2
                 text_align = QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter
             symbol_rect = QtCore.QRectF(center_x - 13.0, y_value - 11.0, 26.0, 22.0)
 
@@ -714,23 +1174,15 @@ class VerticalProfileWidget(QtWidgets.QWidget):
                 painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
                 painter.drawRoundedRect(symbol_rect, 8.0, 8.0)
 
-            painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 224), 1))
-            painter.setBrush(QtGui.QColor(255, 255, 255, 232))
-            painter.drawRoundedRect(label_rect, 10, 10)
-            if is_selected:
-                painter.setPen(QtGui.QPen(QtGui.QColor("#7a0219"), 1.8))
-                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-                painter.drawRoundedRect(label_rect.adjusted(0.7, 0.7, -0.7, -0.7), 10, 10)
-            painter.setPen(QtGui.QColor("#402f2b"))
-            painter.setFont(title_font)
-            painter.drawText(
-                label_rect.adjusted(8, 6, -8, -30),
-                text_align,
+            _draw_callout_chip(
+                label_rect,
+                color,
                 indicator.label,
+                indicator.value_text or f"{indicator.raw_position:,} raw",
+                text_align,
+                is_selected,
+                accent_on_right=(indicator.side == "left"),
             )
-            painter.setPen(QtGui.QColor("#7a625c"))
-            painter.setFont(value_font)
-            painter.drawText(label_rect.adjusted(8, 32, -8, -6), text_align, indicator.value_text or f"{indicator.raw_position:,}")
             if indicator.label != "Live Z":
                 register_target(key, indicator.label, indicator.raw_position, label_rect, symbol_rect)
 
@@ -739,33 +1191,27 @@ class VerticalProfileWidget(QtWidgets.QWidget):
             is_selected = self._selected_target_key == key
             center_y = to_y(band.raw_bottom)
             band_edge_x = center_x + band.width / 2.0
-            tick_end = body_rect.right() + 18
-            label_rect = QtCore.QRectF(tick_end + 14, label_y, panel.right() - tick_end - 22, label_height)
+            tick_end = body_rect.right() + 10
+            chip_w = min(228.0, max(106.0, panel.right() - tick_end - 14.0))
+            label_rect = QtCore.QRectF(tick_end + 6.0, label_y, chip_w, label_height)
             band_rect = QtCore.QRectF(center_x - band.width / 2.0 - 7.0, center_y - 8.0, band.width + 14.0, 16.0)
-            painter.setPen(QtGui.QPen(QtGui.QColor(band.outline_color), 1.1))
+            outline_color = QtGui.QColor(band.outline_color)
+            painter.setPen(QtGui.QPen(outline_color, 1.15))
             painter.drawLine(QtCore.QPointF(band_edge_x, center_y), QtCore.QPointF(tick_end, center_y))
-            painter.drawLine(QtCore.QPointF(tick_end, center_y), QtCore.QPointF(label_rect.left() - 4, label_rect.center().y()))
+            painter.drawLine(QtCore.QPointF(tick_end, center_y), QtCore.QPointF(label_rect.left() - 2, label_rect.center().y()))
             if is_selected:
                 painter.setPen(QtGui.QPen(QtGui.QColor("#7a0219"), 1.8))
                 painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
                 painter.drawRoundedRect(band_rect, 7.0, 7.0)
-            painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 224), 1))
-            painter.setBrush(QtGui.QColor(255, 255, 255, 232))
-            painter.drawRoundedRect(label_rect, 10, 10)
-            if is_selected:
-                painter.setPen(QtGui.QPen(QtGui.QColor("#7a0219"), 1.8))
-                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-                painter.drawRoundedRect(label_rect.adjusted(0.7, 0.7, -0.7, -0.7), 10, 10)
-            painter.setPen(QtGui.QColor("#402f2b"))
-            painter.setFont(title_font)
-            painter.drawText(
-                label_rect.adjusted(8, 6, -8, -30),
-                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+            _draw_callout_chip(
+                label_rect,
+                outline_color,
                 band.label,
+                band.value_text or f"{band.raw_bottom:,} raw",
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                is_selected,
+                accent_on_right=False,
             )
-            painter.setPen(QtGui.QColor("#7a625c"))
-            painter.setFont(value_font)
-            painter.drawText(label_rect.adjusted(8, 32, -8, -6), QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter, band.value_text or f"{band.raw_bottom:,}")
             register_target(key, band.label, band.raw_bottom, label_rect, band_rect)
 
         for indicator, label_y in zip(left_indicators, left_y):
@@ -1698,6 +2144,7 @@ class ScanWorker(QtCore.QThread):
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self) -> None:
         super().__init__()
+        self.setObjectName("updownWindow")
         self.setWindowTitle("RapidPy Up/Down Control")
         self._settings = load_settings()
         self.settings_profile = self._load_profile(Path(self._settings.settings_path))
@@ -1723,8 +2170,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._motion_fault_message = ""
         self._build_ui()
         self._apply_local_style()
-        self.setMinimumSize(1660, 840)
-        self.resize(1720, 940)
+        self._configure_accessibility()
+        self.setMinimumSize(1160, 740)
+        self.resize(1440, 880)
         self._fit_to_screen()
         self._refresh_ports()
         self._populate_squid_ports()
@@ -1765,12 +2213,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setMinimumSize(min(800, width), min(620, height))
         self.setMaximumSize(area.width(), area.height())  # may grow to the work area
         self.resize(width, height)
-        self._set_compact_layout(width < 1680)
+        self._set_compact_layout(width < COMPACT_LAYOUT_THRESHOLD)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if hasattr(self, '_columns'):
-            self._set_compact_layout(self.width() < 1680)
+            self._set_compact_layout(self.width() < COMPACT_LAYOUT_THRESHOLD)
 
     def _set_compact_layout(self, compact):
         if self._compact_layout == compact:
@@ -1778,9 +2226,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._compact_layout = compact
         if compact:
             self._header_layout.setDirection(QtWidgets.QBoxLayout.Direction.TopToBottom)
-            for title, widget in zip(('Connections & Status', 'Settings & Console', 'Axis Profile', 'Motion & Scan'), (self._header, *self._columns)):
+            for title, widget in zip(
+                ('Connections && Status', 'Settings && Console', 'Axis Profile', 'Motion && Scan'),
+                (self._header, *self._columns),
+            ):
                 page = QtWidgets.QScrollArea()
                 page.setWidgetResizable(True)
+                page.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
                 page.setWidget(widget)
                 self._compact_pages.append(page)
                 self._compact_tabs.addTab(page, title)
@@ -1794,8 +2246,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._header_layout.setDirection(QtWidgets.QBoxLayout.Direction.LeftToRight)
             self._outer_layout.insertWidget(0, self._header)
             self._header.show()
-            for widget in self._columns:
-                self._shell_layout.addWidget(widget)
+            for idx, widget in enumerate(self._columns):
+                stretch = 2 if idx == 1 else (1 if idx == 2 else 0)
+                self._shell_layout.addWidget(widget, stretch)
                 widget.show()
             for page in self._compact_pages:
                 page.deleteLater()
@@ -1805,78 +2258,134 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _build_ui(self) -> None:
         root = QtWidgets.QWidget(self)
-        self.setCentralWidget(root)
+        self._glass_header = install_glass_shell(
+            self,
+            root,
+            title="Up/Down Axis Control",
+            subtitle="Vertical Z-axis positioning, top-switch safety monitoring, vacuum hold, and SQUID Z-profile optimization.",
+            badge="UP/DOWN Z",
+            margins=8,
+        )
+        if self._glass_header.layout() is not None:
+            self._glass_header.layout().setContentsMargins(14, 7, 12, 7)
+            assets_dir = asset_directory(
+                "updown_control_assets",
+                Path(__file__).resolve().parent.parent / "assets",
+            )
+            app_icon = load_app_icon("updown_control_icon.png", assets_dir)
+            if not app_icon.isNull():
+                mark = QtWidgets.QLabel()
+                mark.setPixmap(app_icon.pixmap(30, 30))
+                mark.setFixedSize(32, 32)
+                mark.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                self._glass_header.layout().insertWidget(0, mark)
+        _set_semantic_chip(
+            self._glass_header.status_chip,
+            "Hardware disconnected",
+            "unavailable",
+            accessible_name="Up/Down system status",
+        )
+
         outer = QtWidgets.QVBoxLayout(root)
-        outer.setContentsMargins(12, 12, 12, 12)
-        outer.setSpacing(10)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(8)
 
         header = QtWidgets.QFrame()
         header.setObjectName("card")
         header_layout = QtWidgets.QHBoxLayout(header)
         self._header_layout = header_layout
-        header_layout.setContentsMargins(18, 16, 18, 16)
-        header_layout.setSpacing(12)
-        title_col = QtWidgets.QVBoxLayout()
-        title = QtWidgets.QLabel("Up/Down Axis")
-        title.setObjectName("title")
-        subtitle = QtWidgets.QLabel(
-            "Compact Z-axis control with VB6 raw-count tuning, top-switch status, and Z scanning."
-        )
-        subtitle.setObjectName("headerSubtitle")
-        subtitle.setWordWrap(True)
-        title_col.addWidget(title)
-        title_col.addWidget(subtitle)
-        header_layout.addLayout(title_col, 1)
+        header_layout.setContentsMargins(12, 8, 12, 8)
+        header_layout.setSpacing(10)
 
-        connections_panel = self._build_connections_panel()
-        header_layout.addWidget(connections_panel, 2)
-
-        self.current_position_pill = self._make_pill("Z -- raw")
-        self.top_switch_pill = self._make_pill("Z TOP --")
-        self.meas_pos_pill = self._make_pill("MeasPos --")
-        self.live_raw_label = self._make_pill("Raw --")
-        self.live_cm_label = self._make_pill("Z -- cm")
-        self.live_target_label = self._make_pill("Target --")
-        for pill in (
-            self.current_position_pill,
-            self.top_switch_pill,
-            self.meas_pos_pill,
-            self.live_raw_label,
-            self.live_cm_label,
-            self.live_target_label,
-        ):
-            pill.setMinimumWidth(92)
-            pill.setMinimumHeight(34)
-        self.safety_label = QtWidgets.QLabel()
-        self.safety_label.setObjectName("tableHint")
-        self.safety_label.setWordWrap(True)
-        header_status = QtWidgets.QVBoxLayout()
+        # Left half of top band: Live Z Telemetry & Safety Envelope (highest visual priority)
+        telemetry_box = QtWidgets.QWidget()
+        telemetry_box.setObjectName("columnHost")
+        header_status = QtWidgets.QVBoxLayout(telemetry_box)
         header_status.setObjectName("headerStatusHost")
-        header_status.setSpacing(6)
-        pill_grid = QtWidgets.QGridLayout()
-        pill_grid.setContentsMargins(0, 0, 0, 0)
-        pill_grid.setHorizontalSpacing(6)
-        pill_grid.setVerticalSpacing(6)
-        pill_grid.addWidget(self.current_position_pill, 0, 0)
-        pill_grid.addWidget(self.top_switch_pill, 0, 1)
-        pill_grid.addWidget(self.meas_pos_pill, 0, 2)
-        pill_grid.addWidget(self.live_raw_label, 1, 0)
-        pill_grid.addWidget(self.live_cm_label, 1, 1)
-        pill_grid.addWidget(self.live_target_label, 1, 2)
-        pill_grid.setColumnStretch(0, 1)
-        pill_grid.setColumnStretch(1, 1)
-        pill_grid.setColumnStretch(2, 1)
-        header_status.addLayout(pill_grid)
-        header_status.addWidget(self.safety_label)
-        header_layout.addLayout(header_status, 2)
+        header_status.setContentsMargins(0, 0, 0, 0)
+        header_status.setSpacing(5)
+
+        telemetry_eyebrow = QtWidgets.QLabel("LIVE Z TELEMETRY & SAFETY")
+        telemetry_eyebrow.setObjectName("sectionEyebrow")
+        header_status.addWidget(telemetry_eyebrow)
+
+        hero_row = QtWidgets.QHBoxLayout()
+        hero_row.setContentsMargins(0, 0, 0, 0)
+        hero_row.setSpacing(7)
+
+        hero_card = QtWidgets.QFrame()
+        hero_card.setObjectName("liveHeroCard")
+        hero_card_layout = QtWidgets.QVBoxLayout(hero_card)
+        hero_card_layout.setContentsMargins(10, 5, 10, 5)
+        hero_card_layout.setSpacing(1)
+        hero_cap = QtWidgets.QLabel("LIVE Z POSITION")
+        hero_cap.setObjectName("kpiCaption")
+        self.current_position_pill = QtWidgets.QLabel("Z disconnected")
+        self.current_position_pill.setObjectName("heroPosition")
+        self.current_position_pill.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
+        sub_metrics = QtWidgets.QHBoxLayout()
+        sub_metrics.setContentsMargins(0, 0, 0, 0)
+        sub_metrics.setSpacing(10)
+        self.live_cm_label = QtWidgets.QLabel("Z -- cm")
+        self.live_cm_label.setObjectName("heroCm")
+        self.live_raw_label = QtWidgets.QLabel("Raw --")
+        self.live_raw_label.setObjectName("heroRaw")
+        sub_metrics.addWidget(self.live_cm_label)
+        sub_metrics.addWidget(self.live_raw_label)
+        sub_metrics.addStretch(1)
+        hero_card_layout.addWidget(hero_cap)
+        hero_card_layout.addWidget(self.current_position_pill)
+        hero_card_layout.addLayout(sub_metrics)
+        hero_row.addWidget(hero_card, 5)
+
+        kpi_col = QtWidgets.QGridLayout()
+        kpi_col.setContentsMargins(0, 0, 0, 0)
+        kpi_col.setHorizontalSpacing(6)
+        kpi_col.setVerticalSpacing(5)
+
+        self.top_switch_pill = QtWidgets.QLabel()
+        self.top_switch_pill.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.top_switch_pill.setMinimumHeight(26)
+        _set_semantic_chip(
+            self.top_switch_pill,
+            "Z TOP --",
+            "unavailable",
+            accessible_name="Z-axis top switch status",
+        )
+
+        self.meas_pos_pill = self._make_pill("MeasPos --")
+        self.live_target_label = self._make_pill("Target --")
+        for pill in (self.meas_pos_pill, self.live_target_label):
+            pill.setMinimumWidth(134)
+            pill.setMinimumHeight(26)
+
+        kpi_col.addWidget(self.top_switch_pill, 0, 0, 1, 2)
+        kpi_col.addWidget(self.meas_pos_pill, 1, 0)
+        kpi_col.addWidget(self.live_target_label, 1, 1)
+        kpi_col.setColumnStretch(0, 1)
+        kpi_col.setColumnStretch(1, 1)
+        hero_row.addLayout(kpi_col, 6)
+        header_status.addLayout(hero_row, 1)
+
+        self.safety_label = QtWidgets.QLabel()
+        self.safety_label.setObjectName("safetyBanner")
+        self.safety_label.setWordWrap(True)
+        header_status.addWidget(self.safety_label, 0)
+        header_layout.addWidget(telemetry_box, 11)
+
+        # Right half of top band: Hardware Connections
+        connections_panel = self._build_connections_panel()
+        header_layout.addWidget(connections_panel, 10)
+
         outer.addWidget(header)
-        apply_card_shadow(header)
+        apply_glass_shadow(header, blur=24, offset_y=5, alpha=26)
 
         self._header = header
         self._outer_layout = outer
         self._shell_host = QtWidgets.QWidget()
         shell = QtWidgets.QHBoxLayout(self._shell_host)
-        shell.setSpacing(10)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(8)
         outer.addWidget(self._shell_host, 1)
         self._shell_layout = shell
         self._compact_tabs = QtWidgets.QTabWidget()
@@ -1887,68 +2396,75 @@ class MainWindow(QtWidgets.QMainWindow):
 
         left_host = QtWidgets.QWidget()
         left_host.setObjectName("columnHost")
-        left_host.setMinimumWidth(296)
-        left_host.setMaximumWidth(328)
+        left_host.setMinimumWidth(240)
+        left_host.setMaximumWidth(332)
         left_host_layout = QtWidgets.QVBoxLayout(left_host)
         left_host_layout.setContentsMargins(0, 0, 0, 0)
-        left_host_layout.setSpacing(0)
+        left_host_layout.setSpacing(8)
         shell.addWidget(left_host)
 
         center_host = QtWidgets.QWidget()
         center_host.setObjectName("columnHost")
-        center_host.setMinimumWidth(760)
+        center_host.setMinimumWidth(420)
         center_layout = QtWidgets.QVBoxLayout(center_host)
         center_layout.setContentsMargins(0, 0, 0, 0)
-        center_layout.setSpacing(10)
+        center_layout.setSpacing(8)
         shell.addWidget(center_host, 2)
 
         right_host = QtWidgets.QWidget()
         right_host.setObjectName("columnHost")
-        right_host.setMinimumWidth(580)
+        right_host.setMinimumWidth(504)
+        right_host.setMaximumWidth(664)
         right_layout = QtWidgets.QVBoxLayout(right_host)
         right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(10)
+        right_layout.setSpacing(8)
         right_top = QtWidgets.QHBoxLayout()
         right_top.setContentsMargins(0, 0, 0, 0)
-        right_top.setSpacing(10)
+        right_top.setSpacing(8)
         right_layout.addLayout(right_top, 1)
-        shell.addWidget(right_host)
+        shell.addWidget(right_host, 1)
         self._columns = (left_host, center_host, right_host)
 
         motion_host = QtWidgets.QWidget()
         motion_host.setObjectName("columnHost")
-        motion_host.setMinimumWidth(270)
-        motion_host.setMaximumWidth(296)
+        motion_host.setMinimumWidth(252)
+        motion_host.setMaximumWidth(328)
         motion_layout = QtWidgets.QVBoxLayout(motion_host)
         motion_layout.setContentsMargins(0, 0, 0, 0)
-        motion_layout.setSpacing(10)
-        right_top.addWidget(motion_host)
+        motion_layout.setSpacing(8)
+        right_top.addWidget(motion_host, 1)
 
         scan_host = QtWidgets.QWidget()
         scan_host.setObjectName("columnHost")
-        scan_host.setMinimumWidth(276)
-        scan_host.setMaximumWidth(302)
+        scan_host.setMinimumWidth(244)
+        scan_host.setMaximumWidth(328)
         scan_layout = QtWidgets.QVBoxLayout(scan_host)
         scan_layout.setContentsMargins(0, 0, 0, 0)
-        scan_layout.setSpacing(10)
-        right_top.addWidget(scan_host)
+        scan_layout.setSpacing(8)
+        right_top.addWidget(scan_host, 1)
 
         self._build_settings_card(left_host_layout)
         self._build_console_card(left_host_layout)
-
         self._build_profile_card(center_layout)
-
         self._build_motion_card(motion_layout)
-
         self._build_scan_card(scan_layout)
+        self._glass_header.trailing.addWidget(self.scan_stop_btn)
+
+        self.statusBar().setSizeGripEnabled(False)
+        self.statusBar().showMessage("Hardware disconnected — select COM ports to connect Motor, SQUID, or Vacuum.")
 
     def _build_connections_panel(self) -> QtWidgets.QFrame:
         panel = QtWidgets.QFrame()
         panel.setObjectName("livePanel")
         layout = QtWidgets.QGridLayout(panel)
-        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setContentsMargins(10, 6, 10, 6)
         layout.setHorizontalSpacing(6)
-        layout.setVerticalSpacing(6)
+        layout.setVerticalSpacing(4)
+
+        section_hdr = QtWidgets.QLabel("HARDWARE CONNECTIONS")
+        section_hdr.setObjectName("sectionEyebrow")
+        layout.addWidget(section_hdr, 0, 0, 1, 5)
+
         self.motor_port_combo = QtWidgets.QComboBox()
         self.motor_port_combo.setEditable(True)
         self.squid_port_combo = QtWidgets.QComboBox()
@@ -1982,42 +2498,59 @@ class MainWindow(QtWidgets.QMainWindow):
         ):
             widget.setFixedHeight(26)
 
-        self.refresh_ports_btn.setMinimumWidth(64)
-        self.connect_motor_btn.setMinimumWidth(74)
-        self.disconnect_motor_btn.setMinimumWidth(82)
-        self.connect_squid_btn.setMinimumWidth(74)
-        self.disconnect_squid_btn.setMinimumWidth(82)
-        self.vacuum_connect_btn.setMinimumWidth(74)
-        self.vacuum_disconnect_btn.setMinimumWidth(82)
-        self.vacuum_toggle_btn.setMinimumWidth(92)
+        for combo in (self.motor_port_combo, self.squid_port_combo, self.vacuum_port_combo):
+            combo.setMinimumWidth(78)
+
+        self.connect_motor_btn.setMinimumWidth(70)
+        self.disconnect_motor_btn.setMinimumWidth(78)
+        self.connect_squid_btn.setMinimumWidth(70)
+        self.disconnect_squid_btn.setMinimumWidth(78)
+        self.vacuum_connect_btn.setMinimumWidth(70)
+        self.vacuum_disconnect_btn.setMinimumWidth(78)
+        self.refresh_ports_btn.setMinimumWidth(88)
+        self.vacuum_toggle_btn.setMinimumWidth(88)
 
         motor_label = QtWidgets.QLabel("Motor")
         squid_label = QtWidgets.QLabel("SQUID")
         vacuum_label = QtWidgets.QLabel("Vacuum")
         for label in (motor_label, squid_label, vacuum_label):
-            label.setMinimumWidth(48)
+            label.setMinimumWidth(46)
 
-        layout.addWidget(motor_label, 0, 0)
-        layout.addWidget(self.motor_port_combo, 0, 1)
-        layout.addWidget(self.refresh_ports_btn, 0, 2)
-        layout.addWidget(self.connect_motor_btn, 0, 3)
-        layout.addWidget(self.disconnect_motor_btn, 0, 4)
-        layout.addWidget(squid_label, 1, 0)
-        layout.addWidget(self.squid_port_combo, 1, 1)
-        layout.addWidget(self.connect_squid_btn, 1, 3)
-        layout.addWidget(self.disconnect_squid_btn, 1, 4)
-        layout.addWidget(vacuum_label, 2, 0)
-        layout.addWidget(self.vacuum_port_combo, 2, 1)
-        layout.addWidget(self.vacuum_connect_btn, 2, 2)
-        layout.addWidget(self.vacuum_disconnect_btn, 2, 3)
-        layout.addWidget(self.vacuum_toggle_btn, 2, 4)
-        self.recover_vacuum_btn = QtWidgets.QPushButton('Recover Held Vacuum / Lift Outputs')
-        self.recover_vacuum_btn.clicked.connect(self._recover_vacuum_station)
-        layout.addWidget(self.recover_vacuum_btn, 4, 0, 1, 5)
+        # Aligned columns: Label | Port | Connect | Disconnect | Row action
+        layout.addWidget(motor_label, 1, 0)
+        layout.addWidget(self.motor_port_combo, 1, 1)
+        layout.addWidget(self.connect_motor_btn, 1, 2)
+        layout.addWidget(self.disconnect_motor_btn, 1, 3)
+        layout.addWidget(self.refresh_ports_btn, 1, 4)
+
+        layout.addWidget(squid_label, 2, 0)
+        layout.addWidget(self.squid_port_combo, 2, 1)
+        layout.addWidget(self.connect_squid_btn, 2, 2)
+        layout.addWidget(self.disconnect_squid_btn, 2, 3)
+        self._squid_baud_badge = QtWidgets.QLabel(f"{int(self._settings.squid_baud)} baud")
+        self._squid_baud_badge.setObjectName("kpiCaption")
+        self._squid_baud_badge.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self._squid_baud_badge, 2, 4)
+
+        layout.addWidget(vacuum_label, 3, 0)
+        layout.addWidget(self.vacuum_port_combo, 3, 1)
+        layout.addWidget(self.vacuum_connect_btn, 3, 2)
+        layout.addWidget(self.vacuum_disconnect_btn, 3, 3)
+        layout.addWidget(self.vacuum_toggle_btn, 3, 4)
+
+        footer_row = QtWidgets.QHBoxLayout()
+        footer_row.setContentsMargins(0, 2, 0, 0)
+        footer_row.setSpacing(6)
         self.connections_status = QtWidgets.QLabel()
         self.connections_status.setObjectName("tableHint")
         self.connections_status.setWordWrap(True)
-        layout.addWidget(self.connections_status, 3, 0, 1, 5)
+        self.recover_vacuum_btn = QtWidgets.QPushButton("Recover Held Vacuum / Lift Outputs")
+        self.recover_vacuum_btn.setObjectName("recoveryBtn")
+        self.recover_vacuum_btn.setFixedHeight(26)
+        self.recover_vacuum_btn.clicked.connect(self._recover_vacuum_station)
+        footer_row.addWidget(self.connections_status, 1)
+        footer_row.addWidget(self.recover_vacuum_btn, 0)
+        layout.addLayout(footer_row, 4, 0, 1, 5)
         layout.setColumnStretch(1, 1)
 
         self.refresh_ports_btn.clicked.connect(self._refresh_ports)
@@ -2033,17 +2566,15 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _build_settings_card(self, parent: QtWidgets.QVBoxLayout) -> None:
         card, layout = self._build_card(
-            "Settings And References",
-            "Settings file, MeasPos, and VB6 reference heights for the center profile.",
+            "Settings & References",
+            "Profile file, MeasPos, and VB6 Z markers.",
+            compact_subtitle=True,
         )
         card.setProperty("panelRole", "settings")
-        settings_font = QtGui.QFont(self.font())
-        if settings_font.pointSizeF() > 0:
-            settings_font.setPointSizeF(settings_font.pointSizeF() + 0.7)
-        card.setFont(settings_font)
-        layout.setVerticalSpacing(8)
-        layout.setHorizontalSpacing(10)
+        layout.setVerticalSpacing(4)
+        layout.setHorizontalSpacing(6)
         self.settings_path_edit = QtWidgets.QLineEdit(str(self.settings_profile.path))
+        self.settings_path_edit.setPlaceholderText("Path to Paleomag_v3.INI or JSON settings")
         self.settings_browse_btn = QtWidgets.QPushButton("Browse")
         self.settings_reload_btn = QtWidgets.QPushButton("Reload")
         self.save_settings_btn = QtWidgets.QPushButton("Save File")
@@ -2052,13 +2583,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.meas_pos_spin = QtWidgets.QSpinBox()
         self.meas_pos_spin.setRange(-2_000_000_000, 2_000_000_000)
         self.apply_suggestion_btn = QtWidgets.QPushButton("Use Suggestion")
+        self.apply_suggestion_btn.setObjectName("secondaryTint")
         self.apply_suggestion_btn.setEnabled(False)
         self.assumed_target_label = QtWidgets.QLabel()
         self.assumed_target_label.setObjectName("tableHint")
         self.assumed_target_label.setWordWrap(True)
+        self.assumed_target_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Minimum
+        )
         self.reference_positions_label = QtWidgets.QLabel()
         self.reference_positions_label.setObjectName("tableHint")
         self.reference_positions_label.setWordWrap(True)
+        self.reference_positions_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Minimum
+        )
 
         for widget in (
             self.settings_path_edit,
@@ -2068,25 +2606,31 @@ class MainWindow(QtWidgets.QMainWindow):
             self.meas_pos_spin,
             self.apply_suggestion_btn,
         ):
-            widget.setMinimumHeight(30)
+            widget.setFixedHeight(25)
 
-        layout.addRow("Settings file", self.settings_path_edit)
+        layout.addRow(self.settings_path_edit)
         settings_btn_row = QtWidgets.QHBoxLayout()
         settings_btn_row.setContentsMargins(0, 0, 0, 0)
-        settings_btn_row.setSpacing(4)
-        settings_btn_row.addWidget(self.settings_browse_btn)
-        settings_btn_row.addWidget(self.settings_reload_btn)
-        layout.addRow("", self._layout_widget(settings_btn_row))
+        settings_btn_row.setSpacing(6)
+        settings_btn_row.addWidget(self.settings_browse_btn, 1)
+        settings_btn_row.addWidget(self.settings_reload_btn, 1)
+        layout.addRow(self._layout_widget(settings_btn_row))
+
+        divider = QtWidgets.QFrame()
+        divider.setObjectName("divider")
+        layout.addRow(divider)
+
         layout.addRow("MeasPos", self.meas_pos_spin)
-        layout.addRow("", self.assumed_target_label)
-        layout.addRow("", self.reference_positions_label)
+        layout.addRow(self.assumed_target_label)
+        layout.addRow(self.reference_positions_label)
         save_row = QtWidgets.QHBoxLayout()
-        save_row.setContentsMargins(0, 0, 0, 0)
-        save_row.setSpacing(4)
-        save_row.addWidget(self.apply_suggestion_btn)
-        save_row.addWidget(self.save_settings_btn)
-        layout.addRow("", self._layout_widget(save_row))
-        parent.addWidget(card, 1)
+        save_row.setContentsMargins(0, 2, 0, 0)
+        save_row.setSpacing(6)
+        save_row.addWidget(self.apply_suggestion_btn, 1)
+        save_row.addWidget(self.save_settings_btn, 1)
+        layout.addRow(self._layout_widget(save_row))
+        card.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Maximum)
+        parent.addWidget(card, 0)
 
         self.settings_browse_btn.clicked.connect(self._browse_settings_path)
         self.settings_reload_btn.clicked.connect(self._reload_settings_profile)
@@ -2097,24 +2641,28 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_profile_card(self, parent: QtWidgets.QVBoxLayout) -> None:
         card = QtWidgets.QFrame()
         card.setObjectName("card")
-        apply_card_shadow(card)
+        apply_glass_shadow(card, blur=26, offset_y=6, alpha=26)
         layout = QtWidgets.QVBoxLayout(card)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(8)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+
+        header_row = QtWidgets.QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(8)
         title = QtWidgets.QLabel("Magnetometer Z Profile")
         title.setObjectName("consoleTitle")
-        subtitle = QtWidgets.QLabel(
-            "Holder-bottom referenced bore cartoon using VB6 Z references."
-        )
-        subtitle.setObjectName("subtitle")
-        subtitle.setWordWrap(True)
+        hint = QtWidgets.QLabel("Click marker to set target · Double-click to move")
+        hint.setObjectName("subtitle")
+        header_row.addWidget(title)
+        header_row.addStretch(1)
+        header_row.addWidget(hint)
+
         self.profile_scene = VerticalProfileWidget()
         self.profile_caption = QtWidgets.QLabel()
         self.profile_caption.setObjectName("tableHint")
         self.profile_caption.setWordWrap(True)
 
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
+        layout.addLayout(header_row)
         layout.addWidget(self.profile_scene, 1)
         layout.addWidget(self.profile_caption)
         parent.addWidget(card, 1)
@@ -2124,46 +2672,43 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _build_motion_card(self, parent: QtWidgets.QVBoxLayout) -> None:
         card, layout = self._build_card(
-            "Velocity And Jog",
-            "Raw motion with cm estimates.",
+            "Velocity & Jog",
+            "Raw-count Z motion with live cm estimates.",
             compact_subtitle=True,
         )
         self.z_velocity_spin = QtWidgets.QSpinBox()
         self.z_velocity_spin.setRange(1, 50_000_000)
         self.z_velocity_spin.setSingleStep(100_000)
         self.z_velocity_spin.setGroupSeparatorShown(True)
-        self.z_velocity_spin.setFixedHeight(24)
+        self.z_velocity_spin.setFixedHeight(26)
         self.z_velocity_estimate = QtWidgets.QLabel()
         self.z_velocity_estimate.setObjectName("tableHint")
         self.z_velocity_estimate.setWordWrap(True)
-        self.z_velocity_estimate.setMinimumHeight(36)
 
         self.jog_step_spin = QtWidgets.QSpinBox()
         self.jog_step_spin.setRange(1, 2_000_000_000)
         self.jog_step_spin.setSingleStep(100)
         self.jog_step_spin.setGroupSeparatorShown(True)
-        self.jog_step_spin.setFixedHeight(24)
+        self.jog_step_spin.setFixedHeight(26)
         self.jog_step_estimate = QtWidgets.QLabel()
         self.jog_step_estimate.setObjectName("tableHint")
         self.jog_step_estimate.setWordWrap(True)
-        self.jog_step_estimate.setMinimumHeight(34)
 
         self.target_raw_spin = QtWidgets.QSpinBox()
         self.target_raw_spin.setRange(-2_000_000_000, 2_000_000_000)
         self.target_raw_spin.setGroupSeparatorShown(True)
-        self.target_raw_spin.setFixedHeight(24)
+        self.target_raw_spin.setFixedHeight(26)
         self.target_raw_hint = QtWidgets.QLabel()
         self.target_raw_hint.setObjectName("tableHint")
         self.target_raw_hint.setWordWrap(True)
-        self.target_raw_hint.setMinimumHeight(38)
 
         self.move_target_btn = QtWidgets.QPushButton("Go Target")
         self.move_target_btn.setObjectName("accent")
         self.move_meas_btn = QtWidgets.QPushButton("Move To Meas Target")
         self.home_top_btn = QtWidgets.QPushButton("Home To Top")
         self.recover_stop_btn = QtWidgets.QPushButton("Recover: Verify Stopped In Place")
+        self.recover_stop_btn.setObjectName("recoveryBtn")
         self.recover_stop_btn.clicked.connect(self._recover_lift_stop)
-        layout.addWidget(self.recover_stop_btn)
         self.pickup_btn = QtWidgets.QPushButton("Pickup")
         self.dropoff_btn = QtWidgets.QPushButton("Dropoff")
         self.susceptibility_btn = QtWidgets.QPushButton("Susc. Meter")
@@ -2171,18 +2716,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pickup_raw_spin = QtWidgets.QSpinBox()
         self.pickup_raw_spin.setRange(-2_000_000_000, 2_000_000_000)
         self.pickup_raw_spin.setGroupSeparatorShown(True)
-        self.pickup_raw_spin.setFixedHeight(24)
+        self.pickup_raw_spin.setFixedHeight(26)
         self.dropoff_raw_spin = QtWidgets.QSpinBox()
         self.dropoff_raw_spin.setRange(-2_000_000_000, 2_000_000_000)
         self.dropoff_raw_spin.setGroupSeparatorShown(True)
-        self.dropoff_raw_spin.setFixedHeight(24)
+        self.dropoff_raw_spin.setFixedHeight(26)
         self.susceptibility_raw_spin = QtWidgets.QSpinBox()
         self.susceptibility_raw_spin.setRange(-2_000_000_000, 2_000_000_000)
         self.susceptibility_raw_spin.setGroupSeparatorShown(True)
-        self.susceptibility_raw_spin.setFixedHeight(24)
+        self.susceptibility_raw_spin.setFixedHeight(26)
 
-        self.jog_up_btn = QtWidgets.QPushButton("Jog Up")
-        self.jog_down_btn = QtWidgets.QPushButton("Jog Down")
+        self.jog_up_btn = QtWidgets.QPushButton("▲ Jog Up")
+        self.jog_down_btn = QtWidgets.QPushButton("▼ Jog Down")
 
         for button in (
             self.move_target_btn,
@@ -2193,13 +2738,25 @@ class MainWindow(QtWidgets.QMainWindow):
             self.dropoff_btn,
             self.susceptibility_btn,
         ):
-            button.setFixedHeight(28)
-        self.home_top_btn.setFixedHeight(32)
+            button.setFixedHeight(26)
+        self.home_top_btn.setFixedHeight(27)
+        self.recover_stop_btn.setFixedHeight(28)
+
+        body = QtWidgets.QVBoxLayout()
+        body.setContentsMargins(0, 2, 0, 0)
+        body.setSpacing(4)
+
+        params_hdr = QtWidgets.QLabel("MOTION PARAMETERS")
+        params_hdr.setObjectName("sectionEyebrow")
+        body.addWidget(params_hdr)
+
+        for hint_lbl in (self.z_velocity_estimate, self.jog_step_estimate, self.target_raw_hint):
+            hint_lbl.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Minimum)
 
         grid = QtWidgets.QGridLayout()
-        grid.setContentsMargins(2, 4, 2, 8)
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(14)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(4)
         grid.addWidget(QtWidgets.QLabel("Z velocity"), 0, 0)
         grid.addWidget(self.z_velocity_spin, 0, 1)
         grid.addWidget(self.z_velocity_estimate, 1, 0, 1, 2)
@@ -2209,14 +2766,42 @@ class MainWindow(QtWidgets.QMainWindow):
         grid.addWidget(QtWidgets.QLabel("Raw target"), 4, 0)
         grid.addWidget(self.target_raw_spin, 4, 1)
         grid.addWidget(self.target_raw_hint, 5, 0, 1, 2)
-        grid.addWidget(self.move_target_btn, 6, 0)
-        grid.addWidget(self.move_meas_btn, 6, 1)
-        grid.addWidget(self.jog_up_btn, 7, 0)
-        grid.addWidget(self.jog_down_btn, 7, 1)
-        grid.addWidget(self.home_top_btn, 8, 0, 1, 2)
-        for row in (1, 3, 5, 6, 7, 8):
-            grid.setRowStretch(row, 1)
-        motion_body = self._layout_widget(grid)
+        grid.setColumnStretch(1, 1)
+        body.addLayout(grid)
+
+        divider_move = QtWidgets.QFrame()
+        divider_move.setObjectName("divider")
+        body.addWidget(divider_move)
+
+        actions_hdr = QtWidgets.QLabel("MOVE & JOG")
+        actions_hdr.setObjectName("sectionEyebrow")
+        body.addWidget(actions_hdr)
+
+        action_grid = QtWidgets.QGridLayout()
+        action_grid.setContentsMargins(0, 0, 0, 0)
+        action_grid.setHorizontalSpacing(6)
+        action_grid.setVerticalSpacing(5)
+        action_grid.addWidget(self.move_target_btn, 0, 0)
+        action_grid.addWidget(self.move_meas_btn, 0, 1)
+        action_grid.addWidget(self.jog_up_btn, 1, 0)
+        action_grid.addWidget(self.jog_down_btn, 1, 1)
+        action_grid.addWidget(self.home_top_btn, 2, 0, 1, 2)
+        action_grid.setColumnStretch(0, 2)
+        action_grid.setColumnStretch(1, 3)
+        body.addLayout(action_grid)
+
+        body.addStretch(1)
+
+        divider_rec = QtWidgets.QFrame()
+        divider_rec.setObjectName("divider")
+        body.addWidget(divider_rec)
+
+        rec_hdr = QtWidgets.QLabel("SAFETY RECOVERY")
+        rec_hdr.setObjectName("sectionEyebrow")
+        body.addWidget(rec_hdr)
+        body.addWidget(self.recover_stop_btn)
+
+        motion_body = self._layout_widget(body)
         motion_body.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Expanding)
         layout.addRow(motion_body)
         parent.addWidget(card, 1)
@@ -2233,7 +2818,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_scan_card(self, parent: QtWidgets.QVBoxLayout) -> None:
         card, layout = self._build_card(
             "Measurement Z Optimization",
-            "Scan around MeasPos and fit best Z.",
+            "Scan SQUID moment around MeasPos and fit peak Z.",
             compact_subtitle=True,
         )
         self.sample_height_spin = QtWidgets.QDoubleSpinBox()
@@ -2265,56 +2850,70 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scan_window_hint.setWordWrap(True)
 
         self.take_baseline_btn = QtWidgets.QPushButton("Take Baseline")
-        self.take_baseline_btn.setObjectName("accent")
+        self.take_baseline_btn.setObjectName("secondaryTint")
         self.baseline_label = QtWidgets.QLabel("Baseline not captured")
+        self.baseline_label.setObjectName("tableHint")
         self.baseline_label.setWordWrap(True)
         self.scan_start_btn = QtWidgets.QPushButton("Start Scan")
         self.scan_start_btn.setObjectName("accent")
-        self.scan_stop_btn = QtWidgets.QPushButton("Stop")
+        self.scan_stop_btn = QtWidgets.QPushButton("Stop Scan")
+        self.scan_stop_btn.setObjectName("danger")
         self.scan_stop_btn.setEnabled(False)
         self.scan_result_label = QtWidgets.QLabel("No scan result yet.")
         self.scan_result_label.setObjectName("tableHint")
         self.scan_result_label.setWordWrap(True)
 
-        form = QtWidgets.QFormLayout()
-        form.setContentsMargins(0, 10, 0, 0)
-        form.setHorizontalSpacing(10)
-        form.setVerticalSpacing(12)
-        form.addRow("Sample ht", self.sample_height_spin)
-        form.addRow("Half-range", self.scan_half_range_spin)
-        form.addRow("Step", self.scan_step_spin)
-        form.addRow("Settle", self.scan_settle_spin)
-        lower_stack = QtWidgets.QVBoxLayout()
-        lower_stack.setContentsMargins(0, 6, 0, 0)
-        lower_stack.setSpacing(10)
-        lower_stack.addWidget(self.scan_window_hint)
-        lower_stack.addWidget(self.take_baseline_btn)
-        lower_stack.addWidget(self.baseline_label)
-        scan_btn_row = QtWidgets.QHBoxLayout()
-        scan_btn_row.setContentsMargins(0, 0, 0, 0)
-        scan_btn_row.setSpacing(8)
-        scan_btn_row.addWidget(self.scan_start_btn)
-        scan_btn_row.addWidget(self.scan_stop_btn)
-        lower_stack.addWidget(self._layout_widget(scan_btn_row))
-        lower_stack.addWidget(self.scan_result_label)
         for widget in (
             self.sample_height_spin,
             self.scan_half_range_spin,
             self.scan_step_spin,
             self.scan_settle_spin,
+        ):
+            widget.setFixedHeight(26)
+        for widget in (
             self.take_baseline_btn,
             self.scan_start_btn,
             self.scan_stop_btn,
         ):
-            widget.setMinimumHeight(30)
-        self.baseline_label.setObjectName("tableHint")
-        self.baseline_label.setMinimumHeight(40)
+            widget.setFixedHeight(30)
+
+        body = QtWidgets.QVBoxLayout()
+        body.setContentsMargins(0, 4, 0, 0)
+        body.setSpacing(6)
+
+        window_hdr = QtWidgets.QLabel("SCAN WINDOW")
+        window_hdr.setObjectName("sectionEyebrow")
+        body.addWidget(window_hdr)
+
+        form = QtWidgets.QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(6)
+        form.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.addRow("Sample height", self.sample_height_spin)
+        form.addRow("Half-range", self.scan_half_range_spin)
+        form.addRow("Step size", self.scan_step_spin)
+        form.addRow("Settle time", self.scan_settle_spin)
+        body.addLayout(form)
+        body.addWidget(self.scan_window_hint)
+
+        divider_acq = QtWidgets.QFrame()
+        divider_acq.setObjectName("divider")
+        body.addWidget(divider_acq)
+
+        acq_hdr = QtWidgets.QLabel("BASELINE & ACQUISITION")
+        acq_hdr.setObjectName("sectionEyebrow")
+        body.addWidget(acq_hdr)
+        body.addWidget(self.take_baseline_btn)
+        body.addWidget(self.baseline_label)
+
+        body.addWidget(self.scan_start_btn)
+        body.addWidget(self.scan_result_label)
+        body.addStretch(1)
+
         self.scan_start_btn.setMinimumWidth(0)
         self.scan_stop_btn.setMinimumWidth(0)
-        lower_body = self._layout_widget(lower_stack)
-        lower_body.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Expanding)
-        form.addRow(lower_body)
-        scan_body = self._layout_widget(form)
+        scan_body = self._layout_widget(body)
         scan_body.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Expanding)
         layout.addRow(scan_body)
         parent.addWidget(card, 1)
@@ -2389,20 +2988,20 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_console_card(self, parent: QtWidgets.QVBoxLayout) -> None:
         card = QtWidgets.QFrame()
         card.setObjectName("card")
-        apply_card_shadow(card)
+        apply_glass_shadow(card, blur=24, offset_y=6, alpha=24)
         layout = QtWidgets.QVBoxLayout(card)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(8)
-        title = QtWidgets.QLabel("Console")
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+        title = QtWidgets.QLabel("Activity Console")
         title.setObjectName("consoleTitle")
         layout.addWidget(title)
         self.console = QtWidgets.QPlainTextEdit()
         self.console.setObjectName("console")
         self.console.setReadOnly(True)
-        self.console.setMinimumHeight(104)
-        self.console.setMaximumHeight(146)
+        self.console.setMinimumHeight(74)
+        self.console.setPlaceholderText("Connection, motion, safety, and scan events appear here.")
         layout.addWidget(self.console, 1)
-        parent.addWidget(card)
+        parent.addWidget(card, 1)
 
     def _build_card(
         self,
@@ -2413,13 +3012,13 @@ class MainWindow(QtWidgets.QMainWindow):
     ) -> tuple[QtWidgets.QFrame, QtWidgets.QFormLayout]:
         card = QtWidgets.QFrame()
         card.setObjectName("card")
-        apply_card_shadow(card)
+        apply_glass_shadow(card, blur=24, offset_y=6, alpha=24)
         outer = QtWidgets.QVBoxLayout(card)
         if compact_subtitle:
-            outer.setContentsMargins(12, 7, 12, 10)
-            outer.setSpacing(1)
+            outer.setContentsMargins(10, 8, 10, 8)
+            outer.setSpacing(2)
         else:
-            outer.setContentsMargins(12, 12, 12, 12)
+            outer.setContentsMargins(12, 10, 12, 10)
             outer.setSpacing(4)
         title = QtWidgets.QLabel(title_text)
         title.setObjectName("consoleTitle")
@@ -2437,7 +3036,7 @@ class MainWindow(QtWidgets.QMainWindow):
         form.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         form.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignLeft)
         form.setFormAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
-        form.setContentsMargins(0, 0 if compact_subtitle else 2, 0, 0)
+        form.setContentsMargins(0, 2, 0, 0)
         form.setSpacing(4)
         outer.addLayout(form, 1)
         return card, form
@@ -2447,7 +3046,7 @@ class MainWindow(QtWidgets.QMainWindow):
         label.setObjectName("valuePill")
         label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred)
-        label.setMinimumHeight(38)
+        label.setMinimumHeight(30)
         return label
 
     def _layout_widget(self, layout: QtWidgets.QLayout) -> QtWidgets.QWidget:
@@ -2457,161 +3056,101 @@ class MainWindow(QtWidgets.QMainWindow):
         return widget
 
     def _apply_local_style(self) -> None:
-        compact_font = QtGui.QFont(self.font())
-        compact_size = compact_font.pointSizeF()
-        if compact_size > 0:
-            compact_font.setPointSizeF(max(8.2, compact_size - 0.9))
-            self.setFont(compact_font)
-        self.setStyleSheet(
-            self.styleSheet()
-            + """
-            QWidget#columnHost, QWidget#layoutWrapper {
-                background: transparent;
-            }
-            QFrame#card QWidget {
-                background: transparent;
-            }
-            QFrame#card QPushButton {
-                background: rgba(255, 255, 255, 0.96);
-                color: #2f2827;
-                border: 1px solid rgba(122, 2, 25, 0.45);
-                border-radius: 14px;
-            }
-            QFrame#card QPushButton:hover {
-                background: rgba(255, 255, 255, 1.0);
-            }
-            QFrame#card QPushButton:pressed {
-                background: rgba(244, 238, 231, 1.0);
-            }
-            QFrame#card QPushButton#accent {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #7a0219, stop:1 #5a0013);
-                color: #fff9eb;
-                border: 1px solid rgba(122, 2, 25, 0.85);
-                font-weight: 680;
-            }
-            QFrame#card QPushButton#accent:hover {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #8a0220, stop:1 #650016);
-            }
-            QFrame#card QPushButton#accent:pressed {
-                background: #5a0013;
-            }
-            QFrame#card QPushButton[vacuumActive="true"] {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #7a0219, stop:1 #5a0013);
-                color: #fff9eb;
-                border: 1px solid rgba(122, 2, 25, 0.85);
-                font-weight: 680;
-            }
-            QFrame#card QPushButton[vacuumActive="true"]:hover {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #8a0220, stop:1 #650016);
-            }
-            QScrollArea#panelScroll { background: transparent; border: none; }
-            QScrollArea#panelScroll > QWidget > QWidget { background: transparent; }
-            QLabel#subtitle {
-                color: #6d5a55;
-                font-size: 10px;
-            }
-            QLabel#compactSubtitle {
-                color: #6d5a55;
-                font-size: 9px;
-            }
-            QLabel#headerSubtitle {
-                color: #6d5a55;
-                font-size: 11.5px;
-                font-weight: 520;
-            }
-            QLabel#tableHint {
-                color: #5e4b47;
-                background: rgba(255, 252, 248, 0.78);
-                border: 1px solid rgba(122, 2, 25, 0.10);
-                border-radius: 12px;
-                padding: 6px 8px;
-                font-size: 10px;
-            }
-            QLabel#tableHint[faultActive="true"] {
-                color: #6a1111;
-                background: rgba(140, 0, 0, 0.10);
-                border: 1px solid rgba(140, 0, 0, 0.35);
-                font-weight: 600;
-            }
-            QLabel#consoleTitle {
-                color: #5d0013;
-                font-size: 14px;
-                font-weight: 700;
-            }
-            QPlainTextEdit#console {
-                background: rgba(255, 255, 255, 0.94);
-                color: #2f2827;
-                border-radius: 16px;
-                border: 1px solid rgba(122, 2, 25, 0.16);
-                padding: 8px;
-                selection-background-color: rgba(122, 2, 25, 0.18);
-                selection-color: #2f2827;
-            }
-            QPushButton {
-                min-height: 26px;
-                padding: 4px 9px;
-                font-size: 11px;
-            }
-            QPushButton#accent {
-                min-height: 26px;
-                padding: 4px 10px;
-                font-size: 11px;
-            }
-            QSpinBox, QDoubleSpinBox, QLineEdit, QComboBox {
-                min-height: 25px;
-                font-size: 10.9px;
-            }
-            QComboBox::drop-down {
-                width: 22px;
-                margin: 3px;
-            }
-            QAbstractSpinBox {
-                padding-right: 24px;
-            }
-            QAbstractSpinBox::up-button,
-            QAbstractSpinBox::down-button {
-                width: 18px;
-            }
-            QAbstractSpinBox::up-button {
-                margin: 4px 4px 1px 0px;
-            }
-            QAbstractSpinBox::down-button {
-                margin: 1px 4px 4px 0px;
-            }
-            QAbstractSpinBox::up-arrow,
-            QAbstractSpinBox::down-arrow {
-                width: 10px;
-                height: 10px;
-            }
-            QLabel#valuePill {
-                background: rgba(255, 255, 255, 0.90);
-                border: 1px solid rgba(122, 2, 25, 0.14);
-                border-radius: 18px;
-                font-size: 11px;
-                font-weight: 650;
-                padding: 8px 12px;
-                min-width: 116px;
-            }
-            QFrame[panelRole="settings"] QLineEdit,
-            QFrame[panelRole="settings"] QSpinBox,
-            QFrame[panelRole="settings"] QDoubleSpinBox {
-                min-height: 28px;
-                font-size: 11.2px;
-            }
-            QFrame[panelRole="settings"] QPushButton {
-                min-height: 28px;
-                padding: 5px 10px;
-                font-size: 11px;
-            }
-            QFrame[panelRole="settings"] QLabel#tableHint {
-                font-size: 10.8px;
-                padding: 8px 10px;
-            }
-            QFrame#card {
-                margin: 0px;
-            }
-            """
+        app = QtWidgets.QApplication.instance()
+        if isinstance(app, QtWidgets.QApplication):
+            apply_glassmorphism_theme(app)
+        if UPDOWN_GLASS_QSS not in self.styleSheet():
+            self.setStyleSheet(self.styleSheet() + UPDOWN_GLASS_QSS)
+
+    def _configure_accessibility(self) -> None:
+        accessible_labels = (
+            (self.motor_port_combo, "Motor serial COM port"),
+            (self.connect_motor_btn, "Connect Z-axis motor"),
+            (self.disconnect_motor_btn, "Disconnect Z-axis motor"),
+            (self.refresh_ports_btn, "Refresh serial COM port list"),
+            (self.squid_port_combo, "SQUID magnetometer serial COM port"),
+            (self.connect_squid_btn, "Connect SQUID magnetometer"),
+            (self.disconnect_squid_btn, "Disconnect SQUID magnetometer"),
+            (self.vacuum_port_combo, "Vacuum controller serial COM port"),
+            (self.vacuum_connect_btn, "Connect vacuum controller"),
+            (self.vacuum_disconnect_btn, "Disconnect vacuum controller"),
+            (self.vacuum_toggle_btn, "Toggle vacuum specimen hold"),
+            (self.recover_vacuum_btn, "Recover held vacuum or lift outputs"),
+            (self.current_position_pill, "Live Z position readout"),
+            (self.live_cm_label, "Live Z position in centimeters"),
+            (self.live_raw_label, "Live Z position in raw counts"),
+            (self.top_switch_pill, "Z-axis top switch status"),
+            (self.meas_pos_pill, "Current MeasPos calibration value"),
+            (self.live_target_label, "Active Z target raw position"),
+            (self.safety_label, "Z-axis safety envelope and motion fault status"),
+            (self.settings_path_edit, "Settings INI or JSON file path"),
+            (self.settings_browse_btn, "Browse for settings file"),
+            (self.settings_reload_btn, "Reload settings profile"),
+            (self.meas_pos_spin, "Measurement position calibration in raw counts"),
+            (self.apply_suggestion_btn, "Apply scan-suggested MeasPos value"),
+            (self.save_settings_btn, "Save MeasPos to settings file"),
+            (self.z_velocity_spin, "Z-axis raw velocity"),
+            (self.jog_step_spin, "Relative jog step size in raw counts"),
+            (self.target_raw_spin, "Absolute raw Z target position"),
+            (self.move_target_btn, "Move Z-axis to raw target"),
+            (self.move_meas_btn, "Move Z-axis to assumed measurement target"),
+            (self.jog_up_btn, "Jog Z-axis upward by jog step"),
+            (self.jog_down_btn, "Jog Z-axis downward by jog step"),
+            (self.home_top_btn, "Home Z-axis to top switch"),
+            (self.recover_stop_btn, "Recover lift by verifying stopped in place"),
+            (self.sample_height_spin, "Sample height in centimeters"),
+            (self.scan_half_range_spin, "Measurement Z-scan half-range in centimeters"),
+            (self.scan_step_spin, "Measurement Z-scan step size in centimeters"),
+            (self.scan_settle_spin, "Measurement Z-scan settle time in seconds"),
+            (self.take_baseline_btn, "Capture SQUID baseline reading"),
+            (self.scan_start_btn, "Start measurement Z optimization scan"),
+            (self.scan_stop_btn, "Stop active measurement Z scan"),
+            (self.console, "Activity log console"),
         )
+        for widget, name in accessible_labels:
+            widget.setAccessibleName(name)
+
+    def _sync_operator_status(self) -> None:
+        header = getattr(self, "_glass_header", None)
+        if header is None:
+            return
+        fault_msg = getattr(self, "_motion_fault_message", "")
+        scan_running = getattr(self, "_scan_worker", None) is not None
+        held = self._station_outputs_held()
+        vac_faulted = held and getattr(self._vacuum_session, "faulted", False)
+        motor_ok = self.controller.is_connected
+        squid_ok = self.squid.is_connected
+        vac_ok = self.vacuum.is_connected
+
+        if fault_msg:
+            _set_semantic_chip(header.status_chip, "Motion fault — verify stopped", "error", accessible_name="Up/Down system status")
+            bar_msg = f"ERROR — {fault_msg}"
+        elif vac_faulted:
+            _set_semantic_chip(header.status_chip, "Vacuum recovery pending", "error", accessible_name="Up/Down system status")
+            bar_msg = "ERROR — Vacuum recovery pending. Use Recover Held Vacuum / Lift Outputs."
+        elif scan_running:
+            _set_semantic_chip(header.status_chip, "Z scan running", "active", accessible_name="Up/Down system status")
+            bar_msg = "ACTIVE — Measurement Z scan in progress. Use Stop Scan to abort safely."
+        elif held:
+            _set_semantic_chip(header.status_chip, "Vacuum hold active", "warning", accessible_name="Up/Down system status")
+            bar_msg = "WARNING — Vacuum specimen hold is active; station ownership is retained."
+        elif motor_ok and squid_ok:
+            _set_semantic_chip(header.status_chip, "Motor & SQUID connected", "ready", accessible_name="Up/Down system status")
+            bar_msg = "READY — Motor and SQUID connected. Click bore markers to target or run Z optimization."
+        elif motor_ok:
+            _set_semantic_chip(header.status_chip, "Motor connected", "ready", accessible_name="Up/Down system status")
+            bar_msg = "READY — Z-axis motor connected. Connect SQUID to run measurement Z optimization."
+        elif squid_ok or vac_ok:
+            connected = [name for name, ok in (("SQUID", squid_ok), ("Vacuum", vac_ok)) if ok]
+            _set_semantic_chip(header.status_chip, f"{' & '.join(connected)} connected", "ready", accessible_name="Up/Down system status")
+            bar_msg = f"READY — {' & '.join(connected)} connected. Connect Motor for Z-axis motion."
+        else:
+            _set_semantic_chip(header.status_chip, "Hardware disconnected", "unavailable", accessible_name="Up/Down system status")
+            bar_msg = "UNAVAILABLE — Hardware disconnected. Select COM ports above to connect Motor, SQUID, or Vacuum."
+
+        status_bar = self.statusBar()
+        if status_bar is not None:
+            status_bar.showMessage(bar_msg)
 
     def _append(self, message: str) -> None:
         scrollbar = self.console.verticalScrollBar()
@@ -2840,7 +3379,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.target_raw_spin.setValue(self.settings_profile.meas_pos)
         self.meas_pos_spin.setValue(self.settings_profile.meas_pos)
         del blockers
-        self.meas_pos_pill.setText(f"MeasPos {self.settings_profile.meas_pos:,}")
+        self.meas_pos_pill.setText(f"MeasPos {self.settings_profile.meas_pos:,} raw")
         self._calibration = read_calibration_from_settings(self.settings_profile.path)
         self._pending_meas_pos_suggestion = None
         self.apply_suggestion_btn.setEnabled(False)
@@ -3127,9 +3666,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _set_motion_fault(self, message: str | None) -> None:
         self._motion_fault_message = "" if message is None else message
         self.safety_label.setProperty("faultActive", bool(self._motion_fault_message))
-        self.safety_label.style().unpolish(self.safety_label)
-        self.safety_label.style().polish(self.safety_label)
-        self.safety_label.update()
+        self.safety_label.setProperty("status", "error" if self._motion_fault_message else "neutral")
+        _repolish(self.safety_label)
+        self._sync_operator_status()
 
     def _movement_is_downward(self, start_raw: int, target_raw: int) -> bool:
         return (target_raw - start_raw) * self._measurement_sign() > 0
@@ -3170,8 +3709,17 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._station_outputs_held() and self._vacuum_session.faulted:
             vacuum_state = 'recovery pending'
         self.connections_status.setText(
-            f"Motor {motor_status}; SQUID {squid_status}; Vacuum comm {vacuum_status}, vacuum {vacuum_state}. Top switch reads status bit 4."
+            f"Motor {motor_status} · SQUID {squid_status} · Vacuum {vacuum_status} ({vacuum_state}). Top switch: bit 4."
         )
+        level = "error" if (self._station_outputs_held() and self._vacuum_session.faulted) else (
+            "warning" if self._station_outputs_held() else (
+                "ready" if (self.controller.is_connected or self.squid.is_connected or self.vacuum.is_connected) else "neutral"
+            )
+        )
+        if self.connections_status.property("status") != level:
+            self.connections_status.setProperty("status", level)
+            _repolish(self.connections_status)
+        self._sync_operator_status()
 
     def _profile_model(self, current_raw: int | None) -> ProfileModel:
         counts_per_cm = abs(self._counts_per_cm()) or 961
@@ -3306,7 +3854,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.z_velocity_estimate.setText(self._format_z_velocity_estimate(int(self.z_velocity_spin.value())))
         self.jog_step_estimate.setText(self._format_jog_step_estimate(int(self.jog_step_spin.value())))
         self.target_raw_hint.setText(self._format_target_hint(int(self.target_raw_spin.value())))
-        self.live_target_label.setText(f"Target {self.target_raw_spin.value():,}")
+        self.live_target_label.setText(f"Target {self.target_raw_spin.value():,} raw")
         self._settings.z_velocity_raw = int(self.z_velocity_spin.value())
         self._settings.jog_step_raw = int(self.jog_step_spin.value())
         self._settings.target_raw = int(self.target_raw_spin.value())
@@ -3344,7 +3892,7 @@ class MainWindow(QtWidgets.QMainWindow):
             f"Assumed holder target for MeasPos {self.meas_pos_spin.value():,}: {target:,} raw"
             + ("" if target_cm is None else f" (~{target_cm:+.3f} cm).")
         )
-        self.meas_pos_pill.setText(f"MeasPos {self.meas_pos_spin.value():,}")
+        self.meas_pos_pill.setText(f"MeasPos {self.meas_pos_spin.value():,} raw")
         self._update_reference_positions_text()
         self._refresh_profile_model(self._last_live_raw)
 
@@ -3390,7 +3938,15 @@ class MainWindow(QtWidgets.QMainWindow):
     def _poll_live_state(self) -> None:
         if not self.controller.is_connected:
             self.current_position_pill.setText("Z disconnected")
-            self.top_switch_pill.setText("Z TOP --")
+            if self.current_position_pill.property("status") != "neutral":
+                self.current_position_pill.setProperty("status", "neutral")
+                _repolish(self.current_position_pill)
+            _set_semantic_chip(
+                self.top_switch_pill,
+                "Z TOP --",
+                "unavailable",
+                accessible_name="Z-axis top switch status",
+            )
             self.live_raw_label.setText("Raw --")
             self.live_cm_label.setText("Z -- cm")
             self._update_safety_label(None)
@@ -3402,13 +3958,29 @@ class MainWindow(QtWidgets.QMainWindow):
             top_switch = self.controller.top_switch_active()
         except Exception as exc:
             self.current_position_pill.setText("Z read error")
-            self.top_switch_pill.setText("Z TOP ?")
+            if self.current_position_pill.property("status") != "error":
+                self.current_position_pill.setProperty("status", "error")
+                _repolish(self.current_position_pill)
+            _set_semantic_chip(
+                self.top_switch_pill,
+                "Z TOP ?",
+                "error",
+                accessible_name="Z-axis top switch status",
+            )
             self._append(f"Live poll error: {exc}")
             return
         current_cm = self._raw_to_cm(current_raw)
         self._last_live_raw = current_raw
         self.current_position_pill.setText(f"Z {current_raw:,}")
-        self.top_switch_pill.setText("Z TOP ON" if top_switch else "Z TOP OFF")
+        if self.current_position_pill.property("status") != "ready":
+            self.current_position_pill.setProperty("status", "ready")
+            _repolish(self.current_position_pill)
+        _set_semantic_chip(
+            self.top_switch_pill,
+            "Z TOP ON" if top_switch else "Z TOP OFF",
+            "warning" if top_switch else "ready",
+            accessible_name="Z-axis top switch status",
+        )
         self.live_raw_label.setText(f"Raw {current_raw:,}")
         self.live_cm_label.setText("Z -- cm" if current_cm is None else f"Z {current_cm:+.3f} cm")
         self._update_safety_label(current_raw)
@@ -3633,6 +4205,7 @@ class MainWindow(QtWidgets.QMainWindow):
         worker.log_message.connect(self._append)
         worker.finished.connect(self._scan_thread_finished)
         self._scan_worker = worker
+        self._sync_operator_status()
         self._append(
             f"Starting measurement Z scan with {len(targets)} points around assumed target {assumed_target:,}; "
             f"sample height {self.sample_height_spin.value():.3f} cm, step {self.scan_step_spin.value():.3f} cm, settle {self.scan_settle_spin.value():.2f} s."
@@ -3686,6 +4259,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scan_start_btn.setEnabled(True)
         self.scan_stop_btn.setEnabled(False)
         self._scan_worker = None
+        self._sync_operator_status()
         self._poll_live_state()
         if self._close_after_cleanup:
             QtCore.QTimer.singleShot(0, self.close)
@@ -3781,7 +4355,7 @@ class MainWindow(QtWidgets.QMainWindow):
 def main() -> int:
     app = QtWidgets.QApplication(sys.argv)
     apply_window_bounds_guard(app)
-    apply_liquid_glass_theme(app)
+    apply_glassmorphism_theme(app)
     assets_dir = asset_directory(
         "updown_control_assets",
         Path(__file__).resolve().parent.parent / "assets",
