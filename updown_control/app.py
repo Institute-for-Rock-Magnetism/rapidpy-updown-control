@@ -1033,6 +1033,32 @@ class RawSquidClient:
         self._send(command)
         return command
 
+    def initialize_legacy(self) -> tuple[str, ...]:
+        commands = ("ACR1", "ACLC", "ACSE", "ACF1", "ACLP")
+        for index, command in enumerate(commands):
+            if index:
+                time.sleep(0.05)
+            self._send(command)
+        return commands
+
+    def read_legacy_diagnostic(self, axis: str, reading: str):
+        axis = str(axis).strip().upper()
+        if axis not in ("X", "Y", "Z"):
+            raise SquidCommunicationError("A diagnostic reply requires one SQUID axis.")
+        if reading == "range":
+            self._require_serial().reset_input_buffer()
+            self._send(f"{axis}SSR")
+            response = self._read_response(self.reply_timeout_s)
+            if not response:
+                raise SquidCommunicationError("The SQUID range reply is empty.")
+            return response
+        if reading not in {"count", "dvm"}:
+            raise SquidCommunicationError(f"Unknown SQUID diagnostic: {reading!r}.")
+        suffix = "C" if reading == "count" else "D"
+        self._send(f"{axis}L{suffix}")
+        time.sleep(0.12)
+        return self._query_float(f"{axis}S{suffix}")
+
     def clear_and_reset(self, axis: str = "A") -> tuple[str, ...]:
         """VB6 ``frmSQUID.CLP`` + ``frmSQUID.ResetCount``."""
         commands = (f"{axis}CLP", f"{axis}RC")
