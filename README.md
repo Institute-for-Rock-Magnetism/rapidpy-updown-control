@@ -46,7 +46,7 @@ cd RapidPy\updown_control
 build_windows.bat
 ```
 
-The build writes `dist\RapidPyUpDown.exe` in the repository root and now prefers the repository virtual environment automatically when `.venv\Scripts\python.exe` exists there.
+The build writes `dist\RapidPy\RapidPyUpDown.exe` in the repository root and now prefers the repository virtual environment automatically when `.venv\Scripts\python.exe` exists there.
 
 ## macOS Build
 
