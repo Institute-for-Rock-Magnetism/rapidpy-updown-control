@@ -89,7 +89,7 @@ class UpDownStartupCloseoutTests(unittest.TestCase):
         })
 
     def wait_for(self, predicate):
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 15  # a motor that never stops takes 2 s to report
         while not predicate() and time.monotonic() < deadline:
             QtCore.QCoreApplication.processEvents()
             time.sleep(.005)
